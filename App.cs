@@ -2,6 +2,7 @@
 // One exe that is also its own setup (Setup.cs). It can run without installing too. Build: build.cmd
 // Checks for developers:  AppDriverManager.exe --test out.txt          parser and matching tests
 //                         AppDriverManager.exe --testclose out.txt     closes and reopens throwaway test programs
+//                         AppDriverManager.exe --testwindow out.txt    opening and quitting while the window asks whether to close
 //                         AppDriverManager.exe --testremove out.txt    removes a throwaway test program and its leftovers
 //                         AppDriverManager.exe --leftovers out.txt     what would be offered for every installed program, deletes nothing
 //                         AppDriverManager.exe --scan out.txt          real scan, written as text, installs nothing
@@ -39,7 +40,7 @@ using Microsoft.Win32;
 [assembly: TargetFramework(".NETFramework,Version=v4.8")]
 [assembly: AssemblyTitle("App and Driver Manager")]
 [assembly: AssemblyProduct("App and Driver Manager")]
-[assembly: AssemblyVersion("1.3.0.0")]
+[assembly: AssemblyVersion("1.3.1.0")]
 
 static class Native
 {
@@ -833,10 +834,12 @@ partial class MainUi
     {
         if (Removing && !demo) { e.Cancel = true; return; } // the program's uninstaller is still working
         if (tray != null && !exiting) { e.Cancel = true; W.Hide(); return; } // stays next to the clock, updates carry on
-        if (!Running || demo) return;
+        if (!Running || demo && AskClose == null) { closing = true; return; }
+        closing = true;
         var opt = L.Ar ? MessageBoxOptions.RtlReading | MessageBoxOptions.RightAlign : MessageBoxOptions.None;
-        e.Cancel = MessageBox.Show(W, L.T("التحديث ما زال يعمل. إذا أغلقت النافذة سينتهي التحديث الحالي ثم يتوقف الباقي. هل تريد الإغلاق؟", "Updates are still running. If you close, the current one finishes and the rest stop. Close?"),
-            W.Title, MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.No, opt) != MessageBoxResult.Yes;
+        e.Cancel = !(AskClose != null ? AskClose() : MessageBox.Show(W, L.T("التحديث ما زال يعمل. إذا أغلقت النافذة سينتهي التحديث الحالي ثم يتوقف الباقي. هل تريد الإغلاق؟", "Updates are still running. If you close, the current one finishes and the rest stop. Close?"),
+            W.Title, MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.No, opt) == MessageBoxResult.Yes);
+        closing = !e.Cancel;
     }
 
     public void Fill(List<Update> list) { rows = list.Select(u => new Row(u, this)).ToList(); scanned = drvReady = appsReady = true; scanTime = DateTime.Now; Refresh(); }
@@ -896,6 +899,7 @@ static class Entry
         if (args.Length >= 2 && args[0] == "--test") return Checks.Run(args[1]);
         if (args.Length >= 2 && args[0] == "--testremove") return Checks.Removal(args[1]);
         if (args.Length >= 2 && args[0] == "--leftovers") return Checks.ListLeftovers(args[1]);
+        if (args.Length >= 2 && args[0] == "--testwindow") return Checks.Closing(new Application(), args[1]);
         if (args.Length >= 2 && args[0] == "--testclose") return Checks.Close(args[1]);
         if (args.Length >= 2 && (args[0] == "--scan" || args[0] == "--fetch")) return Checks.Scan(args[1], args[0] == "--fetch");
         if (args.Length >= 1 && args[0] == "--uninstall") return Setup.Uninstall();

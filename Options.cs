@@ -86,7 +86,7 @@ partial class MainUi
         try
         {
             var look = SelfUpdate.Latest();
-            if (await Task.WhenAny(look, Task.Delay(asked ? 30000 : 6000)) != look) { var seen = look.ContinueWith(t => t.Exception, TaskContinuationOptions.OnlyOnFaulted); throw new TimeoutException(L.State(St.Network, -1)); }
+            if (await Task.WhenAny(look, Task.Delay(asked ? 30000 : 12000)) != look) { var seen = look.ContinueWith(t => t.Exception, TaskContinuationOptions.OnlyOnFaulted); throw new TimeoutException(L.State(St.Network, -1)); }
             var r = await look; newer = r.Version > SelfUpdate.Own ? r : null;
             selfNote = newer != null ? L.T("نسخة جديدة متاحة: ", "New version available: ") + newer.Version : asked ? L.T("لديك أحدث نسخة.", "You have the latest version.") : null;
         }
@@ -99,13 +99,13 @@ partial class MainUi
     {
         if (selfBusy || Running || Removing || scanning) return false;
         if (!Setup.IsInstalledCopy) { if (!quiet) OpenPage(SelfUpdate.Page); return false; }
-        selfBusy = true; selfNote = L.T("جاري تثبيت النسخة الجديدة", "Installing the new version"); Refresh();
+        selfBusy = installingSelf = true; selfNote = L.T("جاري تثبيت النسخة الجديدة", "Installing the new version"); Refresh();
         string res;
         try { res = await Task.Run(delegate { return AskWorker(new[] { "SELFUPDATE" }, 1, quiet).FirstOrDefault() ?? "ERROR\t" + L.T("توقف جزء التثبيت قبل أن ينتهي", "The installer part stopped before it finished"); }); }
         catch (Win32Exception e) { res = "ERROR\t" + (e.NativeErrorCode == 1223 ? L.T("رُفض إذن ويندوز.", "The Windows permission was declined.") : e.Message); }
         catch (Exception e) { res = "ERROR\t" + e.Message; }
-        selfBusy = false;
-        if (res == "OK") { Next = tray != null && !W.IsVisible ? "--background" : "--open"; exiting = true; W.Close(); return true; }
+        selfBusy = installingSelf = false;
+        if (res == "OK") { Next = tray != null && !W.IsVisible ? "--background" : "--open"; Leave(); return true; }
         if (res == "SAME") { newer = null; selfNote = L.T("لديك أحدث نسخة.", "You have the latest version."); }
         else selfNote = L.T("لم تُثبَّت النسخة الجديدة: ", "The new version was not installed: ") + res.Substring(res.IndexOf('\t') + 1);
         Refresh(); return false;
@@ -117,6 +117,7 @@ partial class MainUi
         if (starting || scanning || Running || Removing || selfBusy) return;
         starting = true; lastCheck = DateTime.Now; Texts();
         await CheckSelf(false);
+        if (exiting) return;
         if (newer != null && autoSelf && await UpdateSelf(true)) return;
         starting = false;
         await Scan();
@@ -126,18 +127,24 @@ partial class MainUi
 
     public void Listen()
     {
-        Signals.Listen(delegate { W.Dispatcher.BeginInvoke(new Action(Open)); }, delegate { W.Dispatcher.BeginInvoke(new Action(delegate { if (!Running && !Removing && !selfBusy) { exiting = true; W.Close(); } })); });
+        Signals.Listen(delegate { W.Dispatcher.BeginInvoke(new Action(Open)); }, delegate { W.Dispatcher.BeginInvoke(new Action(Quit)); });
         W.Closed += delegate { if (tray != null) tray.Dispose(); Application.Current.Shutdown(); };
     }
-    void Open()
+    // Windows refuses to show or close a window that is already closing, also while it asks "Close?".
+    bool closing, installingSelf;
+    public Func<bool> AskClose; // stands in for the question in the checks
+    public void Quit() { if (!Running && !Removing && !installingSelf) Leave(); }
+    void Leave() { if (closing) return; exiting = true; W.Close(); exiting = closing; }
+    public void Open()
     {
+        if (closing) return;
         W.Show(); if (W.WindowState == WindowState.Minimized) W.WindowState = WindowState.Normal;
         W.Activate();
         if (!scanned) { var t = Start(); }
     }
     public async void StartTray()
     {
-        tray = new Tray(Open, delegate { exiting = true; W.Close(); exiting = false; });
+        tray = new Tray(Open, Leave);
         await Task.Delay(60000); // let Windows finish starting
         while (!exiting)
         {

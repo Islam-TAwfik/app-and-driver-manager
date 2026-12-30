@@ -234,6 +234,29 @@ static class Checks
         Directory.Delete(dir, true); File.WriteAllText(file, res); return res.Contains("FAIL") ? 1 : 0;
     }
 
+    // Being opened again, or asked to quit, while the window asks whether to close.
+    public static int Closing(Application app, string file)
+    {
+        var ui = new MainUi(true, false); string res = "";
+        ui.W.WindowStartupLocation = WindowStartupLocation.Manual; ui.W.Left = -4000; ui.W.ShowInTaskbar = false; ui.W.ShowActivated = false;
+        ui.W.ContentRendered += delegate
+        {
+            try
+            {
+                ui.Running = true;
+                ui.AskClose = delegate { ui.Open(); ui.Running = false; ui.Quit(); ui.Running = true; return false; }; ui.W.Close();
+                res += (ui.W.IsVisible ? "ok    " : "FAIL  ") + "No keeps the window\r\n";
+                ui.Fill(new List<Update>()); ui.Open(); res += "ok    can be opened again after No\r\n";
+                ui.AskClose = delegate { ui.Open(); return true; }; ui.W.Close();
+                res += (!ui.W.IsVisible ? "ok    " : "FAIL  ") + "Yes closes it\r\n"; ui.Open(); ui.Running = false; ui.Quit(); res += "ok    nothing happens after it closed\r\n";
+            }
+            catch (Exception e) { res += "FAIL  " + e; }
+            app.Shutdown();
+        };
+        app.ShutdownMode = ShutdownMode.OnExplicitShutdown; app.Run(ui.W);
+        File.WriteAllText(file, res + (res.Contains("FAIL") ? "FAILED" : "ALL PASSED")); return res.Contains("FAIL") ? 1 : 0;
+    }
+
     public static void ShotSetup(Application app, string[] args)
     {
         int l = Array.IndexOf(args, "--lang"); L.Ar = l > 0 && args[l + 1] == "ar";
