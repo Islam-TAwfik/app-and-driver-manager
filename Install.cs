@@ -17,9 +17,9 @@ using System.Threading;
 static class St
 {
     public const string Waiting = "waiting", Ready = "ready", SetupFailed = "setupfailed", Restore = "restore", Downloading = "downloading", Installing = "installing", Done = "done", DoneRestart = "donerestart",
-        InUse = "inuse", Closing = "closing", Preparing = "preparing", WontClose = "wontclose", OtherInstaller = "otherinstaller", DoneOldLeft = "doneoldleft", Kept = "kept", Mismatch = "mismatch", BadHash = "badhash", NoFile = "nofile", NotApplicable = "notapplicable", NeedsRestart = "needsrestart",
+        InUse = "inuse", Closing = "closing", Preparing = "preparing", WontClose = "wontclose", OtherInstaller = "otherinstaller", Removing = "removing", OldStays = "oldstays", NoCopy = "nocopy", OtherKind = "otherkind", DoneOldLeft = "doneoldleft", Kept = "kept", Mismatch = "mismatch", BadHash = "badhash", NoFile = "nofile", NotApplicable = "notapplicable", NeedsRestart = "needsrestart",
         Busy = "busy", UserCancelled = "usercancelled", Unsupported = "unsupported", AsUser = "asuser", Stopped = "stopped", Timeout = "timeout", Network = "network", Failed = "failed";
-    public static bool IsFinal(string s) { return s != Waiting && s != Ready && s != Restore && s != Downloading && s != Installing && s != AsUser && s != Closing && s != Preparing; }
+    public static bool IsFinal(string s) { return s != Waiting && s != Ready && s != Restore && s != Downloading && s != Installing && s != AsUser && s != Closing && s != Preparing && s != Removing; }
     public static bool IsOk(string s) { return s == Done || s == DoneRestart || s == DoneOldLeft; }
 }
 
@@ -62,16 +62,56 @@ static class Installer
         if (!Regex.IsMatch(u.Id, @"^[^\s""]+$") || !Regex.IsMatch(u.Source, @"^[\w.-]+$")) return new Outcome(St.Failed, "bad id");
         // winget starts deleting the old files of a portable program before it notices that one is in use.
         if (PortableInUse(u.Id)) return new Outcome(St.InUse);
+        if (u.Fresh)
+        {
+            // Services are left to the uninstaller. Only what this person has open counts.
+            var open = Running.In(Running.Folders(u)); int session = System.Diagnostics.Process.GetCurrentProcess().SessionId;
+            if (open.Any(p => p.SessionId == session)) return new Outcome(St.InUse);
+            bool one = Msi.AnyForUser(u.Name);
+            try
+            {
+                return Reinstall(u, progress, delegate(string args) { string t = ""; int c = Winget.WithProgress(progress, delegate { return Proc.Run(Winget.Exe, args, 3600000, out t); }); return Tuple.Create(c, t); },
+                    delegate { return Programs.List().Any(p => p.Name.Equals(u.Name, StringComparison.OrdinalIgnoreCase)); }, one, 15000);
+            }
+            catch (System.ComponentModel.Win32Exception) { return new Outcome(St.AsUser); }
+        }
         progress(u.Fetched ? St.Installing : St.Preparing, -1, "");
-        string o = ""; int code;
+        string o = ""; int code; bool mine = !u.Over && Msi.AllForUser(u.Name);
         // Long, because one limit covers a download of several gigabytes and its installation.
-        try { code = Winget.WithProgress(progress, delegate { return Proc.Run(Winget.Exe, Winget.UpgradeArgs(u.Id, u.Source, u.Over), 3 * 3600000, out o); }); }
+        try { code = Winget.WithProgress(progress, delegate
+            {
+                int c = Proc.Run(Winget.Exe, Winget.UpgradeArgs(u.Id, u.Source, u.Over || mine, mine), 3 * 3600000, out o);
+                if (!mine || (uint)c != NoInstaller) return c;
+                mine = false; return Proc.Run(Winget.Exe, Winget.UpgradeArgs(u.Id, u.Source), 3 * 3600000, out o); // nothing for one user in this version
+            }); }
         catch (System.ComponentModel.Win32Exception) { return new Outcome(St.AsUser); } // winget is per user: let the window try
         var r = FromWinget(code, o);
         // An older second copy makes winget offer the version that is already here.
         if (r.State == St.NotApplicable && Running.Installed(u.Name, u.NewVersion)) return new Outcome(St.DoneOldLeft);
+        if (r.State == St.NotApplicable && u.OldVersion.Length > 0 && Running.Installed(u.Name, u.OldVersion)) return new Outcome(St.OtherKind);
         // The new installer may have added a second copy instead of replacing the first.
-        return u.Over && r.State == St.Done && Running.Installed(u.Name, u.OldVersion) ? new Outcome(St.DoneOldLeft) : r;
+        return (u.Over || mine) && r.State == St.Done && Running.Installed(u.Name, u.OldVersion) ? new Outcome(St.DoneOldLeft) : r;
+    }
+
+    const uint NoInstaller = 0x8A150010;
+
+    // Removes every copy, then installs. Nothing is removed before the new version is here and checked.
+    public static Outcome Reinstall(Update u, Action<string, int, string> progress, Func<string, Tuple<int, string>> winget, Func<bool> listed, bool forUser, int waitMs)
+    {
+        if (!u.Fetched) return new Outcome(St.Network);
+        if (listed())
+        {
+            progress(St.Removing, -1, "");
+            var gone = winget(Winget.RemoveArgs(u.Id, u.Source));
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            while (listed() && gone.Item1 == 0 && sw.ElapsedMilliseconds < waitMs) Thread.Sleep(500); // some uninstallers finish in the background
+            if (listed()) return new Outcome(St.OldStays);
+        }
+        progress(St.Installing, -1, "");
+        var r = winget(Winget.UpgradeArgs(u.Id, u.Source, true, forUser));
+        if (forUser && (uint)r.Item1 == NoInstaller) r = winget(Winget.UpgradeArgs(u.Id, u.Source, true));
+        var o = FromWinget(r.Item1, r.Item2);
+        return St.IsOk(o.State) || listed() ? o : new Outcome(St.NoCopy, o.Detail);
     }
 
     // Portable programs (uv, Bun, FFmpeg...) live in winget's own folder, named after the package ID.
@@ -258,11 +298,11 @@ static class Wire
     public static string Join(params string[] f) { return string.Join("\t", f.Select(Clean)); }
     public static string Pack(int index, Update u)
     {
-        return Join("JOB", index.ToString(), u.Kind, u.Id, u.Source, u.HardwareId, u.InstanceId, u.ClassName, u.NewVersion, u.Name, u.OldVersion, u.Over ? "1" : "0", u.Size.ToString());
+        return Join("JOB", index.ToString(), u.Kind, u.Id, u.Source, u.HardwareId, u.InstanceId, u.ClassName, u.NewVersion, u.Name, u.OldVersion, u.Fresh ? "2" : u.Over ? "1" : "0", u.Size.ToString());
     }
     public static Update Unpack(string[] f)
     {
-        return new Update { Kind = f[2], Id = f[3], Source = f[4], HardwareId = f[5], InstanceId = f[6], ClassName = f[7], NewVersion = f[8], Name = f[9], OldVersion = f[10], Over = f[11] == "1", Size = long.Parse(f[12]) };
+        return new Update { Kind = f[2], Id = f[3], Source = f[4], HardwareId = f[5], InstanceId = f[6], ClassName = f[7], NewVersion = f[8], Name = f[9], OldVersion = f[10], Over = f[11] == "1", Fresh = f[11] == "2", Size = long.Parse(f[12]) };
     }
 }
 

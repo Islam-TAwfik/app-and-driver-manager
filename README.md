@@ -13,7 +13,7 @@ The file is not signed, so Windows SmartScreen may warn about it. Program update
 ## What it does
 
 - **Drivers:** finds newer drivers in the Microsoft Update Catalog and Windows Update. Catalog downloads are checked against Microsoft's SHA-256, and the driver must list your device. Firmware is skipped. "Select all" leaves out storage drivers.
-- **Programs:** updates programs through winget. It can close a program that blocks its own update and reopen it afterwards, if you tick that option.
+- **Programs:** updates programs through winget. It can close a program that blocks its own update and reopen it afterwards, if you tick that option. When an update cannot go over the installed copy, "Reinstall" downloads the new version, removes the old copies and installs it.
 - **Downloads:** each update shows its size, then how much is downloaded and the speed. Up to three programs, plus one driver, download while another update installs. Files are checked before use. Drivers from Windows Update do not show live progress.
 - **Uninstall:** runs the program's own uninstaller, then lists leftover folders, registry keys, services, scheduled tasks and shortcuts. You choose what to delete. Folders go to the Recycle Bin and registry keys are saved to a `.reg` file first. Store apps are not listed.
 

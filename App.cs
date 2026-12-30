@@ -41,7 +41,7 @@ using Microsoft.Win32;
 [assembly: TargetFramework(".NETFramework,Version=v4.8")]
 [assembly: AssemblyTitle("App and Driver Manager")]
 [assembly: AssemblyProduct("App and Driver Manager")]
-[assembly: AssemblyVersion("1.4.1.0")]
+[assembly: AssemblyVersion("1.4.2.0")]
 
 static class Native
 {
@@ -109,7 +109,11 @@ static class L
             case St.Waiting: return T("في الانتظار", "Waiting");
             case St.Downloading: return T("جاري التنزيل", "Downloading") + Traffic(detail);
             case St.Ready: return T("تم التنزيل، في انتظار دوره", "Downloaded, waiting for its turn");
-            case St.SetupFailed: return T("مثبّت البرنامج نفسه فشل (رمز ", "The program's own installer failed (code ") + detail + T("). أعد تشغيل الجهاز وحاول مرة أخرى، أو أزل النسخة القديمة وثبّت الجديدة من موقعه", "). Restart the PC and try again, or remove the old version and install the new one from its website");
+            case St.SetupFailed: return T("فشل مثبّت البرنامج نفسه (رمز ", "Its own installer failed (code ") + detail + ")";
+            case St.Removing: return T("جاري إزالة القديم", "Removing the old version");
+            case St.OtherKind: return T("النسخة الموجودة لا تقبل هذا التحديث. اضغط «إعادة تثبيت»", "The installed copy cannot take this update. Press \"Reinstall\"");
+            case St.OldStays: return T("لم تُزَل النسخة القديمة بالكامل، فلم تُثبَّت الجديدة. أعد تشغيل الجهاز ثم حاول مرة أخرى", "The old version was not fully removed, so the new one was not installed. Restart the PC, then try again");
+            case St.NoCopy: return T("أُزيل القديم ولم يُثبَّت الجديد. اضغط «إعادة تثبيت» للمحاولة مرة أخرى", "The old version is gone and the new one did not install. Press \"Reinstall\" to try again");
             case St.Installing: return T("جاري التثبيت", "Installing");
             case St.Preparing: return T("جاري التنزيل ثم التثبيت", "Downloading, then installing");
             case St.AsUser: return T("يُحدَّث بعد انتهاء الباقي", "Will be updated after the others");
@@ -156,7 +160,7 @@ class Row : INotifyPropertyChanged
     public bool Storage { get { return U.IsDriver && (U.ClassName.Equals("SCSIAdapter", StringComparison.OrdinalIgnoreCase) || U.ClassName.Equals("HDC", StringComparison.OrdinalIgnoreCase)); } }
     // Keeps Latin text in its own order inside an Arabic line.
     public static string Ltr(string s) { return L.Ar ? "\u200E" + s + "\u200E" : s; }
-    public Row(Update u, MainUi owner) { U = u; ui = owner; Ignore = new Cmd(delegate { if (Over) { U.Over = true; ui.Update(false, this); } else ui.ToggleIgnore(this); }); }
+    public Row(Update u, MainUi owner) { U = u; ui = owner; Ignore = new Cmd(delegate { if (Fresh) { if (ui.AskFresh(this)) { U.Fresh = true; ui.Update(false, this); } } else if (Over) { U.Over = true; ui.Update(false, this); } else ui.ToggleIgnore(this); }); }
 
     public event PropertyChangedEventHandler PropertyChanged;
     public void Refresh() { if (PropertyChanged != null) PropertyChanged(this, new PropertyChangedEventArgs(null)); }
@@ -175,7 +179,7 @@ class Row : INotifyPropertyChanged
     {
         get
         {
-            if (State != null) return L.State(State, Pct, Detail) + (State == St.Waiting && U.Size > 0 ? "  ·  " + L.Size(U.Size) : "") + (State == St.Failed && Detail.Length > 0 ? ": " + Ltr(Detail) : "");
+            if (State != null) return L.State(State, Pct, Detail) + (State != St.SetupFailed ? "" : Fresh ? L.T(". اضغط «إعادة تثبيت»", ". Press \"Reinstall\"") : L.T(". أعد تشغيل الجهاز وحاول مرة أخرى", ". Restart the PC and try again")) + (State == St.Waiting && U.Size > 0 ? "  ·  " + L.Size(U.Size) : "") + (State == St.Failed && Detail.Length > 0 ? ": " + Ltr(Detail) : "");
             if (!U.IsDriver) return Ltr(U.Id) + (U.Size > 0 ? (L.Ar ? "\u200F  ·  \u200F" : "  ·  ") + L.Size(U.Size) : "");
             var parts = new List<string>();
             if (U.Vendor.Length > 0) parts.Add(Ltr(U.Vendor));
@@ -194,8 +198,10 @@ class Row : INotifyPropertyChanged
     public ICommand Ignore { get; private set; }
     // After winget refused because the installer changed, the row's button offers to run it anyway.
     bool Over { get { return State == St.OtherInstaller; } }
-    public string IgnoreText { get { return Over ? L.T("تثبيت الجديدة", "Install new") : Ignored ? L.T("إلغاء التجاهل", "Stop ignoring") : L.T("تجاهل", "Ignore"); } }
-    public Visibility IgnoreVisibility { get { return ui.Running || State != null && !Over ? Visibility.Hidden : Visibility.Visible; } }
+    // Runtimes are left out: other programs stop working while they are gone.
+    bool Fresh { get { return !U.IsDriver && !new Program { Name = U.Name }.Shared && (State == St.SetupFailed || State == St.OtherKind || State == St.OldStays || State == St.NoCopy); } }
+    public string IgnoreText { get { return Fresh ? L.T("إعادة تثبيت", "Reinstall") : Over ? L.T("تثبيت الجديدة", "Install new") : Ignored ? L.T("إلغاء التجاهل", "Stop ignoring") : L.T("تجاهل", "Ignore"); } }
+    public Visibility IgnoreVisibility { get { return ui.Running || State != null && !Over && !Fresh ? Visibility.Hidden : Visibility.Visible; } }
     public ImageSource Icon { get { return U.IsDriver ? null : AppIcons.Get(U.Name); } }
     public FontFamily GlyphFont { get { return U.IsDriver ? new FontFamily("Segoe Fluent Icons, Segoe MDL2 Assets") : new FontFamily("Segoe UI Variable Display, Segoe UI"); } }
     public string Glyph
@@ -442,6 +448,13 @@ partial class MainUi
     public void FillPrograms(List<Program> l) { programs = l.Select(p => new ProgramRow(p, this)).ToList(); ShowList(); }
 
     MessageBoxOptions Rtl { get { return L.Ar ? MessageBoxOptions.RtlReading | MessageBoxOptions.RightAlign : MessageBoxOptions.None; } }
+
+    public bool AskFresh(Row r)
+    {
+        return MessageBox.Show(W, r.Name + "\n\n" + L.T("سيُنزَّل الإصدار الجديد أولًا، ثم تُزال كل النسخ المثبتة من هذا البرنامج ويُثبَّت الجديد. قد تُحذف إعداداته. إذا فشل تثبيت الجديد فلن يبقى البرنامج على الجهاز. هل تريد المتابعة؟",
+            "The new version is downloaded first. Then every installed copy of this program is removed and the new one is installed. Its settings may be lost. If the new version does not install, the program will be gone from this PC. Continue?"),
+            W.Title, MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No, Rtl) == MessageBoxResult.Yes;
+    }
 
     public async void RemoveProgram(ProgramRow row)
     {
@@ -794,6 +807,7 @@ partial class MainUi
             foreach (var r in jobs.Where(j => !St.IsFinal(j.State))) r.Set(St.Failed, -1, e.Message);
             finished = true;
         }
+        foreach (var r in jobs) r.U.Fresh = false; // asked for one time only
         if (ahead != null) { var a = ahead; ahead = null; await Task.Run(delegate { a.Clean(i => false); }); }
         var again = reopen.ToList(); reopen.Clear();
         if (again.Count > 0) await Task.Run(delegate { global::Running.Reopen(again); });
@@ -867,7 +881,7 @@ partial class MainUi
     }
 
     public void Fill(List<Update> list) { rows = list.Select(u => new Row(u, this)).ToList(); scanned = drvReady = appsReady = true; scanTime = DateTime.Now; Refresh(); }
-    public void ShowState(string id, string state) { rows.First(r => r.U.Id == id).Set(state, -1, ""); }
+    public void ShowState(string id, string state, string detail = "") { rows.First(r => r.U.Id == id).Set(state, -1, detail); }
     public void AllowClosing() { Get<CheckBox>("CloseOpen").IsChecked = true; }
     public void SelectTab() { foreach (var r in rows) if (!r.Storage) r.Check(true); Texts(); }
     public void Tab(string t) { Get<RadioButton>(t == "apps" ? "TabApps" : t == "remove" ? "TabRemove" : t == "ignored" ? "TabIgnored" : t == "options" ? "TabOptions" : "TabDrivers").IsChecked = true; }

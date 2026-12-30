@@ -28,6 +28,7 @@ class Update
     public Early Early; // a driver that was downloaded and checked before its turn
     public volatile bool Ready; // its turn can come
     public bool Over; // run the new installer over the old copy, even though winget sees another kind of installer
+    public bool Fresh; // remove every installed copy first, then install the new version
     public bool IsDriver { get { return Kind != "winget"; } }
     // Ignoring is per device or per program, so it also covers later versions.
     public string Key { get { return Kind == "winget" ? "app:" + Id : "drv:" + (HardwareId.Length > 0 ? HardwareId : Name); } }
@@ -193,12 +194,37 @@ static class Winget
         try { return action(); } finally { done.Set(); t.Join(5000); }
     }
 
-    public static string UpgradeArgs(string id, string source, bool over = false)
+    public static string UpgradeArgs(string id, string source, bool over = false, bool forUser = false)
     {
         // "install --force" skips the search for an installed copy, which is where winget refuses.
         return (over ? "install --force" : "upgrade") + " --id \"" + id + "\" --exact --source " + source +
-            " --silent --accept-package-agreements --accept-source-agreements --disable-interactivity";
+            (forUser ? " --scope user" : "") + " --silent --accept-package-agreements --accept-source-agreements --disable-interactivity";
     }
+    public static string RemoveArgs(string id, string source)
+    {
+        return "uninstall --id \"" + id + "\" --exact --source " + source + " --all-versions --silent --accept-source-agreements --disable-interactivity";
+    }
+}
+
+// Windows Installer products that belong to one user are sometimes listed as if they belonged to the whole PC.
+// winget believes the list, and then adds a second copy for everyone or refuses a version made for one user.
+static class Msi
+{
+    [System.Runtime.InteropServices.DllImport("msi.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+    static extern int MsiGetProductInfo(string product, string property, StringBuilder value, ref int length);
+    // For each copy with this name in the PC's list: true when it really belongs to this user only.
+    static List<bool> Copies(string name)
+    {
+        var list = new List<bool>();
+        foreach (var p in Programs.List().Where(p => p.Machine && p.Name.Equals(name, StringComparison.OrdinalIgnoreCase)))
+        {
+            Guid g; var v = new StringBuilder(16); int n = v.Capacity;
+            list.Add(Guid.TryParse(p.KeyName, out g) && MsiGetProductInfo(p.KeyName, "AssignmentType", v, ref n) == 0 && v.ToString() == "0");
+        }
+        return list;
+    }
+    public static bool AllForUser(string name) { var c = Copies(name); return c.Count > 0 && c.All(x => x); }
+    public static bool AnyForUser(string name) { return Copies(name).Any(x => x); }
 }
 
 static class Devices

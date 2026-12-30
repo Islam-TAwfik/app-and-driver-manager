@@ -87,6 +87,23 @@ static class Checks
         ok("winget code: other installer type", Installer.FromWinget(unchecked((int)0x8A15008E), "").State == St.OtherInstaller);
         u.Over = true; u.OldVersion = "1.0"; back = Wire.Unpack(Wire.Pack(3, u).Split('\t'));
         ok("wire: install-over and old version", back.Over && back.OldVersion == "1.0");
+        u.Over = false; u.Fresh = true; back = Wire.Unpack(Wire.Pack(3, u).Split('\t')); ok("wire: reinstall", back.Fresh && !back.Over);
+        // Reinstalling, with a pretend winget: fetched, code of removing, copy still listed afterwards, codes of installing.
+        Func<bool, bool, int, bool, uint[], string> re = delegate(bool here0, bool user, int rem, bool stays, uint[] ins)
+        {
+            var did = new List<string>(); bool here = true; int k = 0;
+            var x = Installer.Reinstall(new Update { Kind = "winget", Id = "A.B", Name = "A", Fetched = here0 }, delegate { }, delegate(string c)
+            {
+                if (c.StartsWith("uninstall")) { did.Add(c.Contains("--id \"A.B\" --exact") ? "remove" : "?"); here = stays; return Tuple.Create(rem, ""); }
+                did.Add(c.Contains("--scope user") ? "user" : "any"); uint z = ins[k++]; if (z == 0) here = true; return Tuple.Create(unchecked((int)z), "exit code: 1603");
+            }, delegate { return here; }, user, 0);
+            return string.Join(",", did) + ":" + x.State;
+        };
+        ok("reinstall: nothing removed without the download", re(false, false, 0, false, new uint[] { 0 }) == ":network");
+        ok("reinstall: removes, then installs", re(true, false, 0, false, new uint[] { 0 }) == "remove,any:done");
+        ok("reinstall: stops when the old one stays", re(true, false, 0, true, new uint[] { 0 }) == "remove:oldstays" && re(true, false, 5, true, new uint[] { 0 }) == "remove:oldstays");
+        ok("reinstall: says so when nothing is left", re(true, false, 0, false, new uint[] { 0x8A150006 }) == "remove,any:nocopy");
+        ok("reinstall: for one user first, then any", re(true, true, 0, false, new uint[] { 0 }) == "remove,user:done" && re(true, true, 0, false, new uint[] { 0x8A150010, 0 }) == "remove,user,any:done");
         ok("winget: normal and install-over commands", Winget.UpgradeArgs("A.B", "winget").StartsWith("upgrade --id \"A.B\"") && Winget.UpgradeArgs("A.B", "winget", true).StartsWith("install --force --id \"A.B\""));
         File.WriteAllText(file, o + (bad == 0 ? "ALL PASSED" : bad + " FAILED"));
         return bad;
@@ -316,6 +333,7 @@ static class Checks
         {
             await Task.Delay(400);
             if (args.Contains("--restart")) ui.ShowRestart("Git.Git");
+            if (args.Contains("--fresh")) { ui.ShowState("Zoom.Zoom.EXE", St.OtherKind); ui.ShowState("Git.Git", St.SetupFailed, "1603"); ui.ShowState("Microsoft.VCRedist.2015+.x64", St.SetupFailed, "1603"); ui.ShowState("RARLab.WinRAR", St.NoCopy); }
             if (args.Contains("--other")) ui.ShowState("Zoom.Zoom.EXE", St.OtherInstaller);
             if (args.Contains("--close")) ui.AllowClosing();
             if (args.Contains("--left"))
