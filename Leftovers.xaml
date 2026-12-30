@@ -1,0 +1,12 @@
+<Grid xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" Margin="36,14,36,28">
+  <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+  <StackPanel>
+    <TextBlock x:Name="Title" FontFamily="Segoe UI Variable Display, Segoe UI" FontSize="26" FontWeight="SemiBold" TextWrapping="Wrap"/>
+    <TextBlock x:Name="About" Foreground="{DynamicResource Muted}" Margin="0,6,0,0" TextWrapping="Wrap"/>
+  </StackPanel>
+  <ScrollViewer Grid.Row="1" Margin="0,18,-12,18" VerticalScrollBarVisibility="Auto"><StackPanel x:Name="Items" Margin="0,0,12,0"/></ScrollViewer>
+  <StackPanel Grid.Row="2" Orientation="Horizontal">
+    <Button x:Name="Delete" Style="{DynamicResource Primary}"/>
+    <Button x:Name="Keep" Style="{DynamicResource Quiet}" Height="38" Margin="10,0,0,0" IsCancel="True"/>
+  </StackPanel>
+</Grid>

@@ -1,0 +1,339 @@
+// Installs the chosen updates. The window itself never has administrator rights: it starts this same exe once
+// with "--worker <pipe>" (one Windows permission prompt), sends it the list, and gets progress back over the pipe.
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.IO.Pipes;
+using System.Linq;
+using System.Management;
+using System.Net.Http;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.RegularExpressions;
+using System.Threading;
+
+// Codes, not sentences: the window turns them into Arabic or English.
+static class St
+{
+    public const string Waiting = "waiting", Restore = "restore", Downloading = "downloading", Installing = "installing", Done = "done", DoneRestart = "donerestart",
+        InUse = "inuse", Closing = "closing", Preparing = "preparing", WontClose = "wontclose", OtherInstaller = "otherinstaller", DoneOldLeft = "doneoldleft", Kept = "kept", Mismatch = "mismatch", BadHash = "badhash", NoFile = "nofile", NotApplicable = "notapplicable", NeedsRestart = "needsrestart",
+        Busy = "busy", UserCancelled = "usercancelled", Unsupported = "unsupported", AsUser = "asuser", Stopped = "stopped", Timeout = "timeout", Network = "network", Failed = "failed";
+    public static bool IsFinal(string s) { return s != Waiting && s != Restore && s != Downloading && s != Installing && s != AsUser && s != Closing && s != Preparing; }
+    public static bool IsOk(string s) { return s == Done || s == DoneRestart || s == DoneOldLeft; }
+}
+
+class Outcome
+{
+    public string State, Detail;
+    public Outcome(string s, string d = "") { State = s; Detail = d; }
+}
+
+static class Installer
+{
+    // progress(state, percent); percent is -1 when unknown.
+    public static Outcome Install(Update u, Action<string, int> progress)
+    {
+        try
+        {
+            if (u.Kind == "winget") return App(u, progress);
+            if (u.Kind == "catalog") return CatalogDriver(u, progress);
+            return WuDriver(u, progress);
+        }
+        catch (TimeoutException) { return new Outcome(St.Timeout); }
+        catch (Exception e)
+        {
+            var x = e is AggregateException ? e.GetBaseException() : e;
+            bool net = x is HttpRequestException || x is System.Net.WebException || x is System.Threading.Tasks.TaskCanceledException;
+            return new Outcome(net ? St.Network : St.Failed, x.Message);
+        }
+    }
+
+    public static Outcome App(Update u, Action<string, int> progress)
+    {
+        if (!Regex.IsMatch(u.Id, @"^[^\s""]+$") || !Regex.IsMatch(u.Source, @"^[\w.-]+$")) return new Outcome(St.Failed, "bad id");
+        // winget starts deleting the old files of a portable program before it notices that one is in use.
+        if (PortableInUse(u.Id)) return new Outcome(St.InUse);
+        progress(St.Preparing, -1);
+        string o = ""; int code;
+        // Long, because one limit covers a download of several gigabytes and its installation.
+        try { code = Winget.WithProgress(progress, delegate { return Proc.Run(Winget.Exe, Winget.UpgradeArgs(u.Id, u.Source, u.Over), 3 * 3600000, out o); }); }
+        catch (System.ComponentModel.Win32Exception) { return new Outcome(St.AsUser); } // winget is per user: let the window try
+        var r = FromWinget(code, o);
+        // The new installer may have added a second copy instead of replacing the first.
+        return u.Over && r.State == St.Done && Running.Installed(u.Name, u.OldVersion) ? new Outcome(St.DoneOldLeft) : r;
+    }
+
+    // Portable programs (uv, Bun, FFmpeg...) live in winget's own folder, named after the package ID.
+    public static bool PortableInUse(string id)
+    {
+        return Running.In(Running.PortableRoots().Select(r => Path.Combine(r, id + "_")).ToList()).Count > 0;
+    }
+
+    public static Outcome FromWinget(int code, string output)
+    {
+        switch ((uint)code)
+        {
+            case 0: return new Outcome(St.Done);
+            // Installed for this user only, or refuses to run as administrator: the window runs it without those rights.
+            case 0x8A150056: case 0x8A15007D: return new Outcome(St.AsUser);
+            case 0x8A150109: case 0x8A15010B: return new Outcome(St.DoneRestart);
+            case 0x8A15010A: return new Outcome(St.NeedsRestart);
+            case 0x8A150101: case 0x8A150103: case 0x8A150111: return new Outcome(St.InUse);
+            case 0x8A150102: return new Outcome(St.Busy);
+            case 0x8A15010C: return new Outcome(St.UserCancelled);
+            case 0x8A15002B: return new Outcome(St.NotApplicable);
+            case 0x8A150113: case 0x8A150114: return new Outcome(St.Unsupported);
+            case 0x8A15008E: return new Outcome(St.OtherInstaller);
+            case 0x8A150011: return new Outcome(St.BadHash);
+        }
+        string last = output.Replace("\r", "").Split('\n').Select(l => l.Trim()).LastOrDefault(l => l.Length > 3) ?? "";
+        return new Outcome(St.Failed, last + " (0x" + ((uint)code).ToString("X8") + ")");
+    }
+
+    // Under Windows\Temp when running as administrator, so other programs of the user cannot swap the files.
+    static string work;
+    // Unpacked downloads by hash: one package can serve several devices.
+    static readonly Dictionary<string, string> unpacked = new Dictionary<string, string>();
+    public static void Cleanup() { if (work != null) try { Directory.Delete(work, true); } catch { } work = null; unpacked.Clear(); }
+    static string WorkFolder()
+    {
+        if (work != null) return work;
+        string root = Native.IsAdmin() ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "Temp") : Path.GetTempPath();
+        return work = Directory.CreateDirectory(Path.Combine(root, "AppDriverManager-" + Guid.NewGuid().ToString("N"))).FullName;
+    }
+
+    // Downloads and unpacks a catalog driver and returns the INF files that really are for this device.
+    public static Outcome Fetch(Update u, Action<string, int> progress, List<string> infs)
+    {
+        progress(St.Downloading, 0);
+        var links = Catalog.Links(u.Id).GetAwaiter().GetResult();
+        if (links.Count == 0) return new Outcome(St.NoFile);
+        string dir = WorkFolder(); var folders = new List<string>();
+        for (int i = 0; i < links.Count; i++)
+        {
+            string to;
+            if (unpacked.TryGetValue(links[i].Sha256, out to)) { folders.Add(to); continue; }
+            string key = Guid.NewGuid().ToString("N"), cab = Path.Combine(dir, key + ".cab");
+            int n = i;
+            Download(links[i].Url, cab, delegate(int p) { progress(St.Downloading, (n * 100 + p) / links.Count); });
+            using (var sha = SHA256.Create())
+            using (var f = File.OpenRead(cab))
+                if (Convert.ToBase64String(sha.ComputeHash(f)) != links[i].Sha256) return new Outcome(St.BadHash);
+            string o;
+            to = Directory.CreateDirectory(Path.Combine(dir, key)).FullName;
+            if (Proc.Run(Sys("expand.exe"), "-F:* \"" + cab + "\" \"" + to + "\"", 10 * 60000, out o) != 0) return new Outcome(St.Failed, "expand");
+            File.Delete(cab);
+            unpacked[links[i].Sha256] = to; folders.Add(to);
+        }
+        infs.AddRange(folders.SelectMany(d => Directory.GetFiles(d, "*.inf", SearchOption.AllDirectories)).Where(f => InfFits(File.ReadAllText(f, InfEncoding(f)), u.HardwareId, u.ClassName, Native.IsArm64())));
+        return infs.Count == 0 ? new Outcome(St.Mismatch) : null;
+    }
+
+    static Encoding InfEncoding(string file)
+    {
+        var b = new byte[2];
+        using (var f = File.OpenRead(file)) f.Read(b, 0, 2);
+        return b[0] == 0xFF && b[1] == 0xFE || b[1] == 0 ? Encoding.Unicode : Encoding.Default;
+    }
+
+    public static bool InfFits(string inf, string hardwareId, string className, bool arm)
+    {
+        var lines = inf.Split('\n').Select(l => l.Split(';')[0].Trim()).ToArray();
+        // The whole ID, not the start of a longer one.
+        var id = new Regex(@"(^|[\s,""=])" + Regex.Escape(hardwareId) + @"($|[\s,""])", RegexOptions.IgnoreCase);
+        return lines.Any(l => id.IsMatch(l))
+            && lines.Any(l => Regex.IsMatch(l, @"^Class\s*=\s*""?" + Regex.Escape(className) + @"""?$", RegexOptions.IgnoreCase))
+            && inf.IndexOf(arm ? "NTarm64" : "NTamd64", StringComparison.OrdinalIgnoreCase) >= 0;
+    }
+
+    static string Sys(string exe) { return Path.Combine(Environment.SystemDirectory, exe); }
+
+    static void Download(string url, string file, Action<int> percent)
+    {
+        using (var resp = Catalog.Http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead).GetAwaiter().GetResult())
+        {
+            resp.EnsureSuccessStatusCode();
+            long total = resp.Content.Headers.ContentLength ?? 0, got = 0;
+            int last = -1;
+            using (var s = resp.Content.ReadAsStreamAsync().GetAwaiter().GetResult())
+            using (var f = File.Create(file))
+            {
+                var buf = new byte[1 << 16];
+                while (true)
+                {
+                    var read = s.ReadAsync(buf, 0, buf.Length);
+                    if (!read.Wait(60000)) throw new HttpRequestException("download stalled");
+                    if (read.Result == 0) break;
+                    f.Write(buf, 0, read.Result);
+                    got += read.Result;
+                    int p = total > 0 ? (int)(got * 100 / total) : 0;
+                    if (p != last) percent(last = p);
+                }
+            }
+            if (total > 0 && got != total) throw new HttpRequestException("download incomplete");
+        }
+    }
+
+    static Outcome CatalogDriver(Update u, Action<string, int> progress)
+    {
+        var infs = new List<string>();
+        var bad = Fetch(u, progress, infs);
+        if (bad != null) return bad;
+        progress(St.Installing, -1);
+        bool restart = false; string o = ""; int code = 0;
+        foreach (string inf in infs)
+        {
+            // pnputil checks the driver's signature, and only replaces the current driver if the new one ranks better.
+            code = Proc.Run(Sys("pnputil.exe"), "/add-driver \"" + inf + "\" /install", 20 * 60000, out o);
+            if (code == 3010 || code == 1641) restart = true;
+            else if (code != 0 && code != 259) return new Outcome(St.Failed, "pnputil " + code);
+        }
+        // Believe the device, not the exit code.
+        var now = Devices.InstalledVersion(u.InstanceId);
+        if (now != null && now >= new Version(u.NewVersion)) return new Outcome(restart ? St.DoneRestart : St.Done);
+        return new Outcome(restart ? St.DoneRestart : St.Kept);
+    }
+
+    static Outcome WuDriver(Update u, Action<string, int> progress)
+    {
+        progress(St.Downloading, -1);
+        dynamic session = Activator.CreateInstance(Type.GetTypeFromProgID("Microsoft.Update.Session"));
+        dynamic found = session.CreateUpdateSearcher().Search("UpdateID='" + new Guid(u.Id) + "'");
+        if (found.Updates.Count == 0) return new Outcome(St.NotApplicable);
+        dynamic one = Activator.CreateInstance(Type.GetTypeFromProgID("Microsoft.Update.UpdateColl"));
+        dynamic up = found.Updates.Item(0);
+        if (!up.EulaAccepted) up.AcceptEula();
+        one.Add(up);
+        dynamic dl = session.CreateUpdateDownloader(); dl.Updates = one;
+        dynamic dr = dl.Download();
+        if ((int)dr.ResultCode != 2) return new Outcome(St.Failed, "Windows Update 0x" + ((int)dr.HResult).ToString("X8"));
+        progress(St.Installing, -1);
+        dynamic ins = session.CreateUpdateInstaller(); ins.Updates = one;
+        dynamic ir = ins.Install();
+        if ((int)ir.ResultCode != 2) return new Outcome(St.Failed, "Windows Update 0x" + ((int)ir.HResult).ToString("X8"));
+        return new Outcome((bool)ir.RebootRequired ? St.DoneRestart : St.Done);
+    }
+
+    // Best effort: does nothing when System Protection is off, or when Windows made a point in the last 24 hours.
+    public static bool RestorePoint()
+    {
+        try
+        {
+            using (var c = new ManagementClass(@"\\.\root\default", "SystemRestore", null))
+            using (var p = c.GetMethodParameters("CreateRestorePoint"))
+            {
+                p["Description"] = "App and Driver Manager"; p["RestorePointType"] = 10; p["EventType"] = 100; // 10 = driver install, 100 = begin
+                using (var r = c.InvokeMethod("CreateRestorePoint", p, new InvokeMethodOptions { Timeout = TimeSpan.FromMinutes(3) }))
+                    return Convert.ToUInt32(r["ReturnValue"]) == 0;
+            }
+        }
+        catch (Exception) { return false; }
+    }
+}
+
+// Lines on the pipe: fields separated by tabs.
+static class Wire
+{
+    static string Clean(string s) { return (s ?? "").Replace('\t', ' ').Replace('\r', ' ').Replace('\n', ' '); }
+    public static string Join(params string[] f) { return string.Join("\t", f.Select(Clean)); }
+    public static string Pack(int index, Update u)
+    {
+        return Join("JOB", index.ToString(), u.Kind, u.Id, u.Source, u.HardwareId, u.InstanceId, u.ClassName, u.NewVersion, u.Name, u.OldVersion, u.Over ? "1" : "0");
+    }
+    public static Update Unpack(string[] f)
+    {
+        return new Update { Kind = f[2], Id = f[3], Source = f[4], HardwareId = f[5], InstanceId = f[6], ClassName = f[7], NewVersion = f[8], Name = f[9], OldVersion = f[10], Over = f[11] == "1" };
+    }
+}
+
+static class Worker
+{
+    public static int Serve(string pipeName, bool dry)
+    {
+        using (var pipe = new NamedPipeClientStream(".", pipeName, PipeDirection.InOut, PipeOptions.Asynchronous))
+        {
+            if (!Regex.IsMatch(pipeName, "^AppDriverManager-[0-9a-f]{32}$")) return 2;
+            pipe.Connect(15000);
+            // Anything on this PC can start the task, so take orders only from our own window.
+            if (!Native.ServerIsUs(pipe)) return 3;
+            var r = new StreamReader(pipe, new UTF8Encoding(false));
+            var w = new StreamWriter(pipe, new UTF8Encoding(false)) { AutoFlush = true };
+            Action<int, string, int, string> send = delegate(int i, string s, int p, string d) { lock (w) w.WriteLine(Wire.Join("S", i.ToString(), s, p.ToString(), d)); };
+            var jobs = new List<KeyValuePair<int, Update>>();
+            string line; var deletes = new List<Leftover>();
+            while ((line = r.ReadLine()) != null && line != "GO")
+            {
+                if (line == "PROBE")
+                {
+                    string list = ""; int code = Proc.Run(Winget.Exe, "upgrade --accept-source-agreements --disable-interactivity", 90000, out list);
+                    w.WriteLine("worker administrator: " + Native.IsAdmin() + "\r\nwinget: " + Winget.Exe + "\r\nexit code " + code + ", updates " + Winget.Parse(list).Count);
+                    pipe.WaitForPipeDrain(); return 0;
+                }
+                var f = line.Split('\t');
+                if (f[0] == "UNINSTALL" && f.Length >= 3)
+                {
+                    // Only the name comes from the window. The command is read from the part of the registry that only administrators can change.
+                    var view = f[2] == "32" ? Microsoft.Win32.RegistryView.Registry32 : Microsoft.Win32.RegistryView.Registry64; Program p;
+                    using (var root = Microsoft.Win32.RegistryKey.OpenBaseKey(Microsoft.Win32.RegistryHive.LocalMachine, view))
+                    using (var k = root.OpenSubKey(Programs.Root + "\\" + f[1])) p = Programs.Read(k, f[1], true, view);
+                    string res = "GONE";
+                    try { if (p != null && !Programs.Uninstall(p)) res = "LEFT"; } catch (Exception e) { res = "ERROR\t" + e.Message; }
+                    w.WriteLine(res); pipe.WaitForPipeDrain(); return 0;
+                }
+                if (f[0] == "DEL" && f.Length >= 5) { deletes.Add(Leftover.Unpack(f)); continue; }
+                if (f[0] == "DELETE")
+                {
+                    var going = deletes.Where(l => l.Kind == "key").Select(l => l.Path).ToList();
+                    var others = Programs.List().Where(o => !going.Contains(o.KeyPath, StringComparer.OrdinalIgnoreCase)).ToList();
+                    foreach (var l in deletes) w.WriteLine(Leftovers.Delete(l, others) ? "1" : "0");
+                    pipe.WaitForPipeDrain(); return 0;
+                }
+                if (f[0] == "JOB" && f.Length >= 12) jobs.Add(new KeyValuePair<int, Update>(int.Parse(f[1]), Wire.Unpack(f)));
+            }
+            if (line == null) return 1;
+            bool stop = false;
+            // "STOP", or the window going away, ends the work after the current item. Nothing is cut off half way.
+            string answer = null; var answered = new AutoResetEvent(false);
+            var listen = new Thread(delegate()
+            {
+                try { string l; while ((l = r.ReadLine()) != null) if (l == "STOP") stop = true; else { answer = l; answered.Set(); } } catch { }
+                stop = true; answered.Set();
+            }) { IsBackground = true };
+            listen.Start();
+            if (!dry && jobs.Any(j => j.Value.IsDriver))
+            {
+                send(-1, St.Restore, -1, "");
+                Installer.RestorePoint();
+            }
+            foreach (var j in jobs)
+            {
+                if (stop) { try { send(j.Key, St.Stopped, -1, ""); } catch (IOException) { break; } continue; }
+                int index = j.Key;
+                Action<string, int> progress = delegate(string s, int p) { try { send(index, s, p, ""); } catch (IOException) { stop = true; } };
+                Func<bool, Outcome> run = delegate(bool again) { return dry ? DryRun(progress, !again && j.Value.Id == "Zoom.Zoom.EXE") : Installer.Install(j.Value, progress); };
+                var o = run(false);
+                if (o.State == St.InUse)
+                {
+                    // The window knows whether closing is allowed, and does it.
+                    try { lock (w) w.WriteLine(Wire.Join("C", index.ToString())); } catch (IOException) { break; }
+                    answered.WaitOne(90000);
+                    if (answer == "CLOSED") o = run(true); else if (answer == "WONT") o = new Outcome(St.WontClose);
+                    answer = null;
+                }
+                try { send(index, o.State, -1, o.Detail); } catch (IOException) { break; }
+            }
+            Installer.Cleanup();
+            try { lock (w) w.WriteLine("END"); pipe.WaitForPipeDrain(); } catch (IOException) { }
+            return 0;
+        }
+    }
+
+    static Outcome DryRun(Action<string, int> progress, bool inUse)
+    {
+        if (inUse) return new Outcome(St.InUse);
+        for (int p = 0; p <= 100; p += 20) { progress(St.Downloading, p); Thread.Sleep(60); }
+        progress(St.Installing, -1); Thread.Sleep(200);
+        return new Outcome(St.Done);
+    }
+}
