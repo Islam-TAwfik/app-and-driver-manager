@@ -50,6 +50,13 @@ static class Checks
         ok("inf: other class does not fit", !Installer.InfFits(inf, "PCI\\VEN_1&DEV_2", "Net", false));
         ok("inf: ARM PC does not take x64", !Installer.InfFits(inf, "PCI\\VEN_1&DEV_2", "MEDIA", true));
 
+        string rel = "{\"tag_name\":\"v2.0.1\",\"assets\":[{\"name\":\"AppDriverManager.exe\",\"size\":5,\"digest\":\"sha256:" + new string('a', 64) + "\",\"browser_download_url\":\"" + SelfUpdate.Project + "/releases/download/v2.0.1/AppDriverManager.exe\"}]}";
+        var got = SelfUpdate.Parse(rel);
+        ok("own update: release is read", got != null && got.Version == new Version(2, 0, 1) && got.Size == 5);
+        ok("own update: other address refused", SelfUpdate.Parse(rel.Replace("Islam-TAwfik/", "someone/")) == null);
+        ok("own update: no SHA-256 refused", SelfUpdate.Parse(rel.Replace("sha256:", "md5:")) == null);
+        ok("own update: broken answer", SelfUpdate.Parse("<html>") == null && SelfUpdate.Parse("{}") == null);
+
         ok("throttle page is recognised", Catalog.IsThrottled("<span id=\"ctl00_catalogBody_searchThrottled\">Too many search requests.</span>") && !Catalog.IsThrottled("We did not find any results"));
         CatalogCache.File = file + ".cache"; CatalogCache.Reset();
         CatalogCache.Put("PCI\\X", new List<CatalogRow> { Catalog.MakeRow("id1", "Intel net Driver Update (24.70.0.3)", "P", new DateTime(2026, 7, 28), 5) }); CatalogCache.Put("PCI\\EMPTY", new List<CatalogRow>());
@@ -208,6 +215,25 @@ static class Checks
         return 0;
     }
 
+    // The real latest release, put over a copy of this exe in a temporary folder.
+    public static int OwnUpdate(string file)
+    {
+        string dir = Path.Combine(Path.GetTempPath(), "adm-test-" + Guid.NewGuid().ToString("N")), exe = Path.Combine(dir, "AppDriverManager.exe"), res;
+        Directory.CreateDirectory(dir); File.Copy(Setup.Self, exe);
+        try
+        {
+            var r = SelfUpdate.Latest().Result; var bytes = SelfUpdate.Download(r).Result;
+            using (File.Open(exe, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete)) Setup.Put(bytes, exe, r.Version); // in use, like a running exe
+            res = "latest " + r.Version + ", own " + SelfUpdate.Own + ", in place " + System.Reflection.AssemblyName.GetAssemblyName(exe).Version;
+            try { Setup.Put(bytes, exe, new Version(9, 9, 9)); res += "\r\nFAIL wrong version accepted"; } catch (InvalidDataException) { res += "\r\nok    wrong version refused"; }
+            r.Hash = new string('0', 64);
+            try { SelfUpdate.Download(r).Wait(); res += "\r\nFAIL wrong hash accepted"; } catch (AggregateException) { res += "\r\nok    wrong hash refused"; }
+            res += "\r\nfiles left: " + string.Join(", ", Directory.GetFiles(dir).Select(Path.GetFileName));
+        }
+        catch (Exception e) { res = "FAIL " + e; }
+        Directory.Delete(dir, true); File.WriteAllText(file, res); return res.Contains("FAIL") ? 1 : 0;
+    }
+
     public static void ShotSetup(Application app, string[] args)
     {
         int l = Array.IndexOf(args, "--lang"); L.Ar = l > 0 && args[l + 1] == "ar";
@@ -234,6 +260,7 @@ static class Checks
         ui.W.ContentRendered += async delegate
         {
             await Task.Delay(400);
+            if (args.Contains("--restart")) ui.ShowRestart("Git.Git");
             if (args.Contains("--other")) ui.ShowState("Zoom.Zoom.EXE", St.OtherInstaller);
             if (args.Contains("--close")) ui.AllowClosing();
             if (args.Contains("--left"))

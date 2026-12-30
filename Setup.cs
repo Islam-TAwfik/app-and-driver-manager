@@ -35,33 +35,51 @@ static class Setup
         try
         {
             Directory.CreateDirectory(Folder);
-            foreach (string f in Directory.GetFiles(Folder, "AppDriverManager.exe.*.old")) try { File.Delete(f); } catch (Exception) { } // still running
-            if (!IsInstalledCopy)
-            {
-                // Read and write, not copy: a copy keeps the "came from the internet" mark. A running exe can be renamed but not overwritten.
-                var bytes = File.ReadAllBytes(Self);
-                string old = Exe + "." + Guid.NewGuid().ToString("N") + ".old";
-                bool had = File.Exists(Exe);
-                if (had) File.Move(Exe, old);
-                try { File.WriteAllBytes(Exe, bytes); }
-                catch (Exception) { if (had) { File.Delete(Exe); File.Move(old, Exe); } throw; }
-                if (had) try { File.Delete(old); } catch (Exception) { }
-            }
+            // Read and write, not copy: a copy keeps the "came from the internet" mark.
+            if (!IsInstalledCopy) Put(File.ReadAllBytes(Self), Exe, null);
             Link(DesktopLink, desktop); Link(StartLink, start);
             // A standard user types another account's password. That account cannot start things in this user's session, so Windows keeps asking them.
             if (userSid == UserSid) AddTask(userSid);
-            using (var root = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64))
-            using (var k = root.CreateSubKey(Key))
-            {
-                k.SetValue("DisplayName", Name); k.SetValue("DisplayVersion", Assembly.GetExecutingAssembly().GetName().Version.ToString(3));
-                k.SetValue("Publisher", Name); k.SetValue("DisplayIcon", Exe); k.SetValue("InstallLocation", Folder);
-                k.SetValue("UninstallString", "\"" + Exe + "\" --uninstall"); k.SetValue("QuietUninstallString", "\"" + Exe + "\" --remove");
-                k.SetValue("EstimatedSize", (int)(new FileInfo(Exe).Length / 1024), RegistryValueKind.DWord);
-                k.SetValue("NoModify", 1, RegistryValueKind.DWord); k.SetValue("NoRepair", 1, RegistryValueKind.DWord);
-            }
+            Register(SelfUpdate.Own);
             return 0;
         }
         catch (Exception e) { return e.HResult != 0 ? e.HResult : 1; }
+    }
+
+    // Puts a new exe in place. A running exe can be renamed but not overwritten, so the old one moves aside, and back again if anything goes wrong.
+    public static void Put(byte[] bytes, string exe, Version expected)
+    {
+        foreach (string f in Directory.GetFiles(Path.GetDirectoryName(exe), Path.GetFileName(exe) + ".*.old")) try { File.Delete(f); } catch (Exception) { } // still running
+        string id = Guid.NewGuid().ToString("N"), fresh = exe + "." + id + ".new", old = exe + "." + id + ".old";
+        try
+        {
+            File.WriteAllBytes(fresh, bytes);
+            if (expected != null)
+            {
+                // A file with another version inside would be downloaded again at every start.
+                var n = AssemblyName.GetAssemblyName(fresh);
+                if (n.Name != "AppDriverManager" || SelfUpdate.Short(n.Version) != expected) throw new InvalidDataException(L.T("الملف لا يطابق رقم الإصدار", "The file does not match its version number"));
+            }
+            bool had = File.Exists(exe);
+            if (had) File.Move(exe, old);
+            try { File.Move(fresh, exe); } catch (Exception) { if (had) File.Move(old, exe); throw; }
+            if (had) try { File.Delete(old); } catch (Exception) { }
+        }
+        finally { File.Delete(fresh); }
+    }
+
+    // The entry in Windows' list of installed programs.
+    public static void Register(Version version)
+    {
+        using (var root = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64))
+        using (var k = root.CreateSubKey(Key))
+        {
+            k.SetValue("DisplayName", Name); k.SetValue("DisplayVersion", version.ToString());
+            k.SetValue("Publisher", "Islam Tawfik"); k.SetValue("DisplayIcon", Exe); k.SetValue("InstallLocation", Folder);
+            k.SetValue("UninstallString", "\"" + Exe + "\" --uninstall"); k.SetValue("QuietUninstallString", "\"" + Exe + "\" --remove");
+            k.SetValue("EstimatedSize", (int)(new FileInfo(Exe).Length / 1024), RegistryValueKind.DWord);
+            k.SetValue("NoModify", 1, RegistryValueKind.DWord); k.SetValue("NoRepair", 1, RegistryValueKind.DWord);
+        }
     }
 
     public static int Remove()
@@ -130,10 +148,15 @@ static class Setup
         string title = L.T("مدير البرامج والتعريفات", Name);
         if (MessageBox.Show(L.T("هل تريد إزالة مدير البرامج والتعريفات من هذا الكمبيوتر؟ ستبقى التعريفات والبرامج التي حدّثها كما هي.", "Remove App and Driver Manager from this PC? The drivers and programs it updated stay as they are."),
             title, MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.No, opt) != MessageBoxResult.Yes) return 0;
+        if (!Signals.QuitInstalled())
+        {
+            MessageBox.Show(L.T("البرنامج مفتوح ويعمل الآن. انتظر حتى ينتهي أو أغلقه، ثم حاول مرة أخرى.", "The program is open and working. Let it finish or close it, then try again."), title, MessageBoxButton.OK, MessageBoxImage.Warning, MessageBoxResult.OK, opt); return 1;
+        }
         int code;
         try { code = Elevated("--remove"); }
         catch (Win32Exception e) { if (e.NativeErrorCode == 1223) return 0; code = e.HResult; }
         if (code != 0) { MessageBox.Show(Marshal.GetExceptionForHR(code) == null ? code.ToString() : Marshal.GetExceptionForHR(code).Message, title, MessageBoxButton.OK, MessageBoxImage.Error, MessageBoxResult.OK, opt); return code; }
+        try { AutoStart.On = false; } catch (Exception) { }
         foreach (string f in new[] { MainUi.SettingsFile, CatalogCache.File }) try { File.Delete(f); } catch (Exception) { }
         try { Directory.Delete(Path.GetDirectoryName(MainUi.SettingsFile)); } catch (Exception) { }
         return 0;

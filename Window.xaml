@@ -180,7 +180,10 @@
         <TextBlock x:Name="Headline" FontFamily="Segoe UI Variable Display, Segoe UI" FontSize="30" FontWeight="SemiBold" TextWrapping="Wrap"/>
         <TextBlock x:Name="Sub" Foreground="{DynamicResource Muted}" Margin="0,4,24,0" TextWrapping="Wrap"/>
       </StackPanel>
-      <Button x:Name="Scan" Grid.Column="1" Style="{StaticResource Secondary}" VerticalAlignment="Center"/>
+      <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+        <Button x:Name="Restart" Style="{StaticResource Primary}" Margin="0,0,10,0" Visibility="Collapsed"/>
+        <Button x:Name="Scan" Style="{StaticResource Secondary}"/>
+      </StackPanel>
       <ProgressBar x:Name="ScanBar" Grid.ColumnSpan="2" VerticalAlignment="Bottom" Margin="0,0,0,-14" Visibility="Hidden"/>
     </Grid>
 
@@ -195,6 +198,7 @@
         <RadioButton x:Name="TabApps" Style="{StaticResource Tab}"/>
         <RadioButton x:Name="TabRemove" Style="{StaticResource Tab}"/>
         <RadioButton x:Name="TabIgnored" Style="{StaticResource Tab}"/>
+        <RadioButton x:Name="TabOptions" Style="{StaticResource Tab}"/>
       </DockPanel>
     </Border>
 

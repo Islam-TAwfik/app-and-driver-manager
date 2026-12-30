@@ -270,6 +270,7 @@ static class Worker
                     w.WriteLine("worker administrator: " + Native.IsAdmin() + "\r\nwinget: " + Winget.Exe + "\r\nexit code " + code + ", updates " + Winget.Parse(list).Count);
                     pipe.WaitForPipeDrain(); return 0;
                 }
+                if (line == "SELFUPDATE") { w.WriteLine(SelfUpdate.Apply()); pipe.WaitForPipeDrain(); return 0; }
                 var f = line.Split('\t');
                 if (f[0] == "UNINSTALL" && f.Length >= 3)
                 {

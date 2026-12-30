@@ -7,6 +7,7 @@
 //                         AppDriverManager.exe --scan out.txt          real scan, written as text, installs nothing
 //                         AppDriverManager.exe --fetch out.txt         downloads and checks the drivers found, installs nothing
 //                         AppDriverManager.exe --shot out.png [--lang ar] [--dark] [--tab apps] [--run]   picture with made-up data, or of setup with --setup
+//                         AppDriverManager.exe --testupdate out.txt    downloads the latest release and puts it in a temporary folder
 //                         AppDriverManager.exe --probe out.txt         what the administrator part sees, changes nothing
 using System;
 using System.Collections.Generic;
@@ -38,16 +39,13 @@ using Microsoft.Win32;
 [assembly: TargetFramework(".NETFramework,Version=v4.8")]
 [assembly: AssemblyTitle("App and Driver Manager")]
 [assembly: AssemblyProduct("App and Driver Manager")]
-[assembly: AssemblyVersion("1.2.0.0")]
+[assembly: AssemblyVersion("1.3.0.0")]
 
 static class Native
 {
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     static extern int PrivateExtractIcons(string file, int index, int cx, int cy, IntPtr[] icons, int[] ids, int count, int flags);
     [DllImport("user32.dll")] static extern bool DestroyIcon(IntPtr h);
-    [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr h);
-    [DllImport("user32.dll")] static extern bool IsIconic(IntPtr h);
-    [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr h, int how);
     [DllImport("kernel32.dll", SetLastError = true)] static extern bool GetNamedPipeServerProcessId(IntPtr pipe, out uint id);
     // Whether the program that made this pipe is this same exe.
     public static bool ServerIsUs(NamedPipeClientStream pipe)
@@ -55,12 +53,6 @@ static class Native
         uint id;
         if (!GetNamedPipeServerProcessId(pipe.SafePipeHandle.DangerousGetHandle(), out id)) return false;
         using (var p = Process.GetProcessById((int)id)) return string.Equals(p.MainModule.FileName, Setup.Self, StringComparison.OrdinalIgnoreCase);
-    }
-    // Brings the window that is already open to the front.
-    public static void ShowOther()
-    {
-        foreach (var p in Process.GetProcessesByName("AppDriverManager"))
-            if (p.MainWindowHandle != IntPtr.Zero) { if (IsIconic(p.MainWindowHandle)) ShowWindow(p.MainWindowHandle, 9); SetForegroundWindow(p.MainWindowHandle); }
     }
     [DllImport("dwmapi.dll")] static extern int DwmSetWindowAttribute(IntPtr h, int attr, ref int value, int size);
     [DllImport("kernel32.dll")] static extern bool IsWow64Process2(IntPtr process, out ushort proc, out ushort machine);
@@ -174,7 +166,7 @@ class Row : INotifyPropertyChanged
         get
         {
             if (State != null) return L.State(State, Pct) + (State == St.Failed && Detail.Length > 0 ? ": " + Ltr(Detail) : "");
-            if (!U.IsDriver) return U.Id;
+            if (!U.IsDriver) return Ltr(U.Id);
             var parts = new List<string>();
             if (U.Vendor.Length > 0) parts.Add(Ltr(U.Vendor));
             if (U.Date.Year > 2000) parts.Add(U.Date.ToString(L.Ar ? "dd/MM/yyyy" : "yyyy-MM-dd", CultureInfo.InvariantCulture));
@@ -248,7 +240,7 @@ class ProgramRow : INotifyPropertyChanged
     public string Glyph { get { return Icon != null ? "" : P.Name.Substring(0, 1).ToUpperInvariant(); } }
     public ICommand Remove { get; private set; }
     public string RemoveText { get { return L.T("إزالة", "Remove"); } }
-    public bool CanRemove { get { return !ui.Running && !ui.Removing; } }
+    public bool CanRemove { get { return !ui.Running && !ui.Removing && !ui.UpdatingSelf; } }
 }
 
 // Program icons come from the same registry list that Settings > Apps uses.
@@ -285,10 +277,11 @@ static class AppIcons
     }
 }
 
-class MainUi
+partial class MainUi
 {
     public readonly Window W;
     public bool Running, Removing;
+    public bool UpdatingSelf { get { return selfBusy; } }
     List<ProgramRow> programs; bool programsLoading; string removeNote;
     bool RemoveTab { get { return Get<RadioButton>("TabRemove").IsChecked == true; } }
     public readonly HashSet<string> Ignored = new HashSet<string>();
@@ -308,6 +301,7 @@ class MainUi
         demo = demoMode;
         dark = forceDark ?? SystemDark(); W = LoadWindow(dark);
         if (!demo) LoadSettings();
+        MakeOptions();
         SystemEvents.UserPreferenceChanged += delegate { W.Dispatcher.BeginInvoke(new Action(delegate { if (forceDark == null && SystemDark() != dark) { dark = !dark; Theme(W, dark); Native.Frame(W, dark); Refresh(); } })); };
         W.StateChanged += delegate
         {
@@ -318,11 +312,11 @@ class MainUi
         Get<Button>("Close").Click += delegate { W.Close(); };
         Get<Button>("Min").Click += delegate { W.WindowState = WindowState.Minimized; };
         Get<Button>("Max").Click += delegate { W.WindowState = W.WindowState == WindowState.Maximized ? WindowState.Normal : WindowState.Maximized; };
-        Get<Button>("Lang").Click += delegate { L.Ar = !L.Ar; SaveSettings(); Refresh(); };
-        Get<Button>("Scan").Click += delegate { if (RemoveTab) LoadPrograms(); else Scan(); };
+        Get<Button>("Lang").Visibility = Visibility.Collapsed; // only setup shows it, here it is in the options
+        Get<Button>("Scan").Click += delegate { if (RemoveTab) LoadPrograms(); else { var t = Scan(); } };
         Get<Button>("Go").Click += delegate { if (Running) Stop(); else Update(); };
         Get<Button>("EmptyButton").Click += delegate { try { Process.Start("ms-windows-store://pdp/?ProductId=9NBLGGH4NNS1"); } catch (Win32Exception) { } };
-        foreach (string t in new[] { "TabDrivers", "TabApps", "TabRemove", "TabIgnored" }) Get<RadioButton>(t).Checked += delegate { ShowList(); };
+        foreach (string t in new[] { "TabDrivers", "TabApps", "TabRemove", "TabIgnored", "TabOptions" }) Get<RadioButton>(t).Checked += delegate { ShowList(); };
         var co = Get<CheckBox>("CloseOpen"); co.IsChecked = closeOpen;
         RoutedEventHandler coSet = delegate { closeOpen = co.IsChecked == true; SaveSettings(); };
         co.Checked += coSet; co.Unchecked += coSet;
@@ -383,7 +377,7 @@ class MainUi
         {
             if (!File.Exists(SettingsFile)) return;
             foreach (string l in File.ReadAllLines(SettingsFile))
-                if (l.StartsWith("lang=")) L.Ar = l == "lang=ar"; else if (l == "close=1") closeOpen = true; else if (l.StartsWith("ignore=")) Ignored.Add(l.Substring(7));
+                if (l.StartsWith("lang=")) L.Ar = l == "lang=ar"; else if (l == "close=1") closeOpen = true; else if (l == "selfupdate=0") autoSelf = false; else if (l.StartsWith("ignore=")) Ignored.Add(l.Substring(7));
         }
         catch (IOException) { } catch (UnauthorizedAccessException) { }
     }
@@ -393,7 +387,7 @@ class MainUi
         try
         {
             Directory.CreateDirectory(Path.GetDirectoryName(SettingsFile));
-            File.WriteAllLines(SettingsFile, new[] { "lang=" + (L.Ar ? "ar" : "en"), "close=" + (closeOpen ? "1" : "0") }.Concat(Ignored.Select(i => "ignore=" + i)));
+            File.WriteAllLines(SettingsFile, new[] { "lang=" + (L.Ar ? "ar" : "en"), "close=" + (closeOpen ? "1" : "0"), "selfupdate=" + (autoSelf ? "1" : "0") }.Concat(Ignored.Select(i => "ignore=" + i)));
         }
         catch (IOException) { } catch (UnauthorizedAccessException) { }
     }
@@ -415,7 +409,8 @@ class MainUi
     {
         var list = Get<ListBox>("List");
         list.ItemTemplate = (DataTemplate)W.FindResource(RemoveTab ? "ProgramRow" : "Row");
-        if (RemoveTab)
+        if (OptionsTab) list.ItemsSource = null;
+        else if (RemoveTab)
         {
             if (programs == null && !programsLoading) LoadPrograms();
             string find = Get<TextBox>("Find").Text.Trim();
@@ -541,9 +536,10 @@ class MainUi
     }
 
     // Starts the administrator part. The scheduled task does it without a Windows prompt when the program is installed.
-    static Process StartWorker(string name, Task wait, bool dry)
+    static Process StartWorker(string name, Task wait, bool dry, bool quiet = false)
     {
         if (!dry && Setup.StartTask(name) && wait.Wait(20000)) return null;
+        if (quiet) throw new IOException(L.T("لم يبدأ جزء التثبيت", "The installer part did not start"));
         var psi = new ProcessStartInfo(Setup.Self, "--worker " + name + (dry ? " --dry" : "")) { UseShellExecute = true };
         if (!dry) psi.Verb = "runas";
         var p = Process.Start(psi);
@@ -552,11 +548,11 @@ class MainUi
     }
 
     // Sends lines to the administrator part and returns its answers.
-    public static List<string> AskWorker(IEnumerable<string> lines, int answers)
+    public static List<string> AskWorker(IEnumerable<string> lines, int answers, bool quiet = false)
     {
         string name = "AppDriverManager-" + Guid.NewGuid().ToString("N"); var got = new List<string>();
         using (var pipe = new NamedPipeServerStream(name, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous))
-        using (StartWorker(name, pipe.WaitForConnectionAsync(), false))
+        using (StartWorker(name, pipe.WaitForConnectionAsync(), false, quiet))
         {
             var w = new StreamWriter(pipe, new UTF8Encoding(false)) { AutoFlush = true }; var r = new StreamReader(pipe, new UTF8Encoding(false));
             foreach (string l in lines) w.WriteLine(l);
@@ -570,7 +566,6 @@ class MainUi
         W.FlowDirection = L.Ar ? FlowDirection.RightToLeft : FlowDirection.LeftToRight;
         W.Language = XmlLanguage.GetLanguage(L.Ar ? "ar" : "en-US");
         W.Title = Get<TextBlock>("AppName").Text = L.T("مدير البرامج والتعريفات", "App and Driver Manager");
-        Get<Button>("Lang").Content = L.Ar ? "English" : "العربية";
         int d = rows.Count(r => !r.Ignored && r.U.IsDriver), a = rows.Count(r => !r.Ignored && !r.U.IsDriver), ig = rows.Count(r => r.Ignored);
         int left = rows.Count(r => !r.Ignored && !St.IsOk(r.State ?? ""));
         Get<RadioButton>("TabDrivers").Content = L.T("التعريفات", "Drivers") + (drvReady ? "  " + d : "");
@@ -578,8 +573,12 @@ class MainUi
         Get<RadioButton>("TabRemove").Content = L.T("إزالة البرامج", "Uninstall") + (programs != null ? "  " + programs.Count : "");
         Get<RadioButton>("TabIgnored").Content = L.T("المتجاهَلة", "Ignored") + (ig > 0 ? "  " + ig : "");
 
+        Get<RadioButton>("TabOptions").Content = L.T("الخيارات", "Options");
+        OptionTexts();
+
         string head, sub;
-        if (scanning)
+        if (starting) { head = L.T("جاري البحث عن التحديثات", "Looking for updates"); sub = selfBusy && newer != null ? selfNote : ""; }
+        else if (scanning)
         {
             head = L.T("جاري البحث عن التحديثات", "Looking for updates");
             string ds = drvReady ? L.T("اكتمل فحص التعريفات", "Drivers checked")
@@ -594,7 +593,7 @@ class MainUi
         {
             int ok = rows.Count(r => St.IsOk(r.State ?? "")), bad = rows.Count(r => r.State != null && St.IsFinal(r.State) && !St.IsOk(r.State));
             head = ok == 0 ? L.T("لم يكتمل أي تحديث", "No updates were installed") : L.T("اكتمل ", "") + L.Updates(ok) + L.T("", " installed");
-            sub = (rows.Any(r => r.State == St.DoneRestart) ? L.T("أعد تشغيل الجهاز لإكمال التحديث. ", "Restart the PC to finish. ") : "")
+            sub = (rows.Any(r => r.State == St.DoneRestart) ? L.T("بعض التحديثات تكتمل بعد إعادة تشغيل الكمبيوتر. ", "Some updates finish after the PC restarts. ") : "")
                 + (bad > 0 ? L.T("لم يكتمل: ", "Not finished: ") + bad + L.T(". السبب مكتوب تحت كل اسم.", ". The reason is under each name.") : "");
         }
         else if (!scanned) { head = L.T("جاهز للفحص", "Ready to scan"); sub = ""; }
@@ -605,13 +604,15 @@ class MainUi
                 + (throttled ? L.T(". مايكروسوفت تحد من عدد مرات البحث. أعد الفحص بعد بضع دقائق لاستكمال الأجهزة الباقية: ", ". Microsoft limits how often a PC can search. Scan again in a few minutes to check the remaining devices: ") + unchecked_ : "")
                 + (driversFailed && !throttled ? L.T(". تعذّر فحص التعريفات، تحقق من الإنترنت.", ". Drivers could not be checked. Check the internet connection.") : "")
                 + (appsFailed && !noWinget ? L.T(". تعذّر فحص البرامج.", ". Programs could not be checked.") : "")
-                + (unchecked_ > 0 && !driversFailed && !throttled ? L.T(". أجهزة تعذّر فحصها: ", ". Devices that could not be checked: ") + unchecked_ : "");
+                + (unchecked_ > 0 && !driversFailed && !throttled ? L.T(". أجهزة تعذّر فحصها: ", ". Devices that could not be checked: ") + unchecked_ : "")
+                + (newer != null ? L.T(". نسخة جديدة من هذا البرنامج متاحة في الخيارات.", ". A new version of this program is available in Options.") : "");
         }
         Get<TextBlock>("Headline").Text = head; Get<TextBlock>("Sub").Text = sub;
         var sb = Get<ProgressBar>("ScanBar");
         sb.Visibility = scanning ? Visibility.Visible : Visibility.Hidden;
         sb.Value = (drvTotal > 0 ? 70.0 * drvDone / drvTotal : 0) + (drvReady ? 20 : 0) + (appsReady ? 10 : 0);
-        var sc = Get<Button>("Scan"); sc.Content = scanned || scanning ? L.T("إعادة الفحص", "Scan again") : L.T("فحص", "Scan"); sc.IsEnabled = !scanning && !Running;
+        var sc = Get<Button>("Scan"); sc.Content = scanned || scanning ? L.T("إعادة الفحص", "Scan again") : L.T("فحص", "Scan"); sc.IsEnabled = !scanning && !Running && !starting && !selfBusy;
+        Get<Button>("Restart").Content = L.T("إعادة تشغيل الكمبيوتر", "Restart the PC"); Get<Button>("Restart").Visibility = needRestart && !Running ? Visibility.Visible : Visibility.Collapsed;
 
         var vis = Visible().Where(r => r.CanSelect && !r.Ignored && !r.Storage).ToList();
         var all = Get<CheckBox>("All"); all.Content = L.T("تحديد الكل", "Select all");
@@ -631,7 +632,13 @@ class MainUi
             : unchecked_ > 0 && !driversFailed ? L.T("تعذّر فحص بعض الأجهزة. أعد الفحص بعد قليل.", "Some devices could not be checked. Scan again in a moment.")
             : driversFailed ? L.T("تعذّر الوصول إلى مايكروسوفت. تحقق من الإنترنت ثم أعد الفحص.", "Could not reach Microsoft. Check the internet connection, then scan again.") : L.T("لا يوجد لدى مايكروسوفت تعريفات أحدث لأجهزتك.", "Microsoft has no newer drivers for your devices.");
 
-        bool rem = RemoveTab;
+        bool rem = RemoveTab, opt = OptionsTab;
+        options.Visibility = opt ? Visibility.Visible : Visibility.Collapsed; Get<ListBox>("List").Visibility = opt ? Visibility.Collapsed : Visibility.Visible; sc.Visibility = opt ? Visibility.Collapsed : Visibility.Visible;
+        if (opt)
+        {
+            all.Visibility = Visibility.Collapsed; Get<StackPanel>("Empty").Visibility = Visibility.Collapsed; sb.Visibility = Visibility.Hidden;
+            if (!Running) { Get<TextBlock>("Headline").Text = L.T("الخيارات", "Options"); Get<TextBlock>("Sub").Text = ""; }
+        }
         var find = Get<TextBox>("Find"); find.Visibility = rem ? Visibility.Visible : Visibility.Collapsed;
         Get<TextBlock>("FindHint").Visibility = rem && find.Text.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
         Get<TextBlock>("FindHint").Text = L.T("ابحث باسم البرنامج", "Find a program"); System.Windows.Automation.AutomationProperties.SetName(find, L.T("ابحث باسم البرنامج", "Find a program"));
@@ -639,15 +646,15 @@ class MainUi
         {
             all.Visibility = Visibility.Collapsed;
             if (!Running && !scanning) { Get<TextBlock>("Headline").Text = Removing ? L.T("جاري إزالة البرنامج", "Removing the program") : L.T("إزالة البرامج", "Uninstall programs"); Get<TextBlock>("Sub").Text = L.T("يُزال البرنامج ثم تُعرض عليك بواقيه لتختار ما يُحذف منها.", "The program is removed, then you choose which leftovers to delete."); }
-            sc.Content = L.T("تحديث القائمة", "Refresh list"); sc.IsEnabled = !Removing && !Running && !programsLoading;
+            sc.Content = L.T("تحديث القائمة", "Refresh list"); sc.IsEnabled = !Removing && !Running && !programsLoading && !selfBusy;
             bool any = Get<ListBox>("List").Items.Count > 0;
             Get<StackPanel>("Empty").Visibility = any ? Visibility.Collapsed : Visibility.Visible; Get<Button>("EmptyButton").Visibility = Visibility.Collapsed;
             Get<TextBlock>("EmptyText").Text = programs == null || programsLoading ? L.T("جاري قراءة البرامج المثبتة", "Reading the installed programs") : L.T("لا يوجد برنامج بهذا الاسم.", "No program with that name.");
         }
-        Get<Border>("Foot").Visibility = rem && !Running && removeNote == null ? Visibility.Collapsed : Visibility.Visible;
+        Get<Border>("Foot").Visibility = !Running && (opt || rem && removeNote == null) ? Visibility.Collapsed : Visibility.Visible;
 
-        var go = Get<Button>("Go"); go.Visibility = rem && !Running ? Visibility.Collapsed : Visibility.Visible; var ft = Get<TextBlock>("FootText"); var fn = Get<TextBlock>("FootNote"); var fb = Get<ProgressBar>("FootBar");
-        var cb = Get<CheckBox>("CloseOpen"); cb.Visibility = Running || rem ? Visibility.Collapsed : Visibility.Visible;
+        var go = Get<Button>("Go"); go.Visibility = (rem || opt) && !Running ? Visibility.Collapsed : Visibility.Visible; var ft = Get<TextBlock>("FootText"); var fn = Get<TextBlock>("FootNote"); var fb = Get<ProgressBar>("FootBar");
+        var cb = Get<CheckBox>("CloseOpen"); cb.Visibility = Running || rem || opt ? Visibility.Collapsed : Visibility.Visible;
         cb.Content = L.T("إغلاق البرامج المفتوحة عند الحاجة ثم إعادة فتحها", "Close open programs when needed, then reopen them");
         cb.ToolTip = L.T("لا يُغلق بالقوة برنامج نافذته تنتظر حفظ عملك. البرامج التي تعمل في الخلفية بلا نافذة تتوقف ولا يُعاد فتحها.", "A program whose window is waiting for you to save is never forced. Background programs without a window are stopped and not reopened.");
         fb.Visibility = Running ? Visibility.Visible : Visibility.Collapsed;
@@ -665,13 +672,13 @@ class MainUi
             int nd = act.Count(r => r.U.IsDriver);
             ft.Text = L.T("المحدد: ", "Selected: ") + act.Count + (act.Count > 0 ? "  ·  " + L.T("تعريفات ", "drivers ") + nd + "  ·  " + L.T("برامج ", "programs ") + (act.Count - nd) : "") + (size > 0 ? "  ·  " + L.T("تنزيل التعريفات ", "Driver downloads ") + L.Size(size) : "");
             fn.Text = notice ?? L.T("بالتحديث أنت توافق على تراخيص البرامج المحددة. احفظ عملك أولًا.", "Updating accepts the licenses of the selected programs. Save your work first.");
-            go.Content = L.T("تحديث المحدد", "Update selected"); go.IsEnabled = act.Count > 0 && !scanning && !Removing;
+            go.Content = L.T("تحديث المحدد", "Update selected"); go.IsEnabled = act.Count > 0 && !scanning && !Removing && !selfBusy && !starting;
         }
     }
 
-    public async void Scan()
+    public async Task Scan()
     {
-        if (scanning || Running || Removing) return;
+        if (scanning || Running || Removing || selfBusy) return;
         rows = new List<Row>(); scanning = true; finished = drvReady = appsReady = noWinget = driversFailed = throttled = appsFailed = false; notice = null; drvDone = drvTotal = unchecked_ = 0;
         Refresh();
         await Task.WhenAll(ScanDrivers(), ScanApps());
@@ -730,7 +737,7 @@ class MainUi
     {
         // Network drivers go last, because installing them drops the connection for a moment.
         var jobs = rows.Where(r => only == null ? r.Active : r == only).OrderBy(r => !r.U.IsDriver ? 0 : r.U.ClassName.Equals("Net", StringComparison.OrdinalIgnoreCase) ? 2 : 1).ToList();
-        if (jobs.Count == 0 || Removing) return;
+        if (jobs.Count == 0 || Removing || selfBusy) return;
         Running = true; stopping = false; finished = false; notice = null; jobTotal = jobs.Count; jobDone = 0;
         foreach (var r in jobs) r.Set(St.Waiting, -1, "");
         Refresh();
@@ -768,6 +775,7 @@ class MainUi
         }
         var again = reopen.ToList(); reopen.Clear();
         if (again.Count > 0) await Task.Run(delegate { global::Running.Reopen(again); });
+        if (jobs.Any(j => j.State == St.DoneRestart)) needRestart = true;
         Running = false; pipeOut = null; notice = finished ? null : notice;
         Refresh();
     }
@@ -824,6 +832,7 @@ class MainUi
     void OnClosing(object s, CancelEventArgs e)
     {
         if (Removing && !demo) { e.Cancel = true; return; } // the program's uninstaller is still working
+        if (tray != null && !exiting) { e.Cancel = true; W.Hide(); return; } // stays next to the clock, updates carry on
         if (!Running || demo) return;
         var opt = L.Ar ? MessageBoxOptions.RtlReading | MessageBoxOptions.RightAlign : MessageBoxOptions.None;
         e.Cancel = MessageBox.Show(W, L.T("التحديث ما زال يعمل. إذا أغلقت النافذة سينتهي التحديث الحالي ثم يتوقف الباقي. هل تريد الإغلاق؟", "Updates are still running. If you close, the current one finishes and the rest stop. Close?"),
@@ -834,7 +843,7 @@ class MainUi
     public void ShowState(string id, string state) { rows.First(r => r.U.Id == id).Set(state, -1, ""); }
     public void AllowClosing() { Get<CheckBox>("CloseOpen").IsChecked = true; }
     public void SelectTab() { foreach (var r in rows) if (!r.Storage) r.Check(true); Texts(); }
-    public void Tab(string t) { Get<RadioButton>(t == "apps" ? "TabApps" : t == "remove" ? "TabRemove" : t == "ignored" ? "TabIgnored" : "TabDrivers").IsChecked = true; }
+    public void Tab(string t) { Get<RadioButton>(t == "apps" ? "TabApps" : t == "remove" ? "TabRemove" : t == "ignored" ? "TabIgnored" : t == "options" ? "TabOptions" : "TabDrivers").IsChecked = true; }
     public string Summary() { return Get<TextBlock>("Headline").Text + " | " + Get<TextBlock>("Sub").Text + " | " + string.Join(",", rows.Select(r => r.State ?? "-")); }
     // Asks the administrator part who it is and what winget it sees.
     public static int Probe(string file)
@@ -882,31 +891,35 @@ static class Entry
         MainUi.LoadLanguage();
         if (args.Length >= 2 && args[0] == "--install") return Setup.Install(args[1], args.Contains("--desktop"), args.Contains("--start"));
         if (args.Length >= 1 && args[0] == "--remove") return Setup.Remove();
+        if (args.Length >= 2 && args[0] == "--testupdate") return Checks.OwnUpdate(args[1]);
         if (args.Length >= 2 && args[0] == "--probe") return MainUi.Probe(args[1]);
         if (args.Length >= 2 && args[0] == "--test") return Checks.Run(args[1]);
         if (args.Length >= 2 && args[0] == "--testremove") return Checks.Removal(args[1]);
         if (args.Length >= 2 && args[0] == "--leftovers") return Checks.ListLeftovers(args[1]);
         if (args.Length >= 2 && args[0] == "--testclose") return Checks.Close(args[1]);
         if (args.Length >= 2 && (args[0] == "--scan" || args[0] == "--fetch")) return Checks.Scan(args[1], args[0] == "--fetch");
-        bool shot = args.Length >= 2 && args[0] == "--shot", first;
-        using (var one = new Mutex(true, shot ? "AppDriverManager.Shot" + Process.GetCurrentProcess().Id : "AppDriverManager.OneInstance", out first))
+        if (args.Length >= 1 && args[0] == "--uninstall") return Setup.Uninstall();
+        bool shot = args.Length >= 2 && args[0] == "--shot", setup = args.Length == 0 && !Setup.IsInstalledCopy, background = args.Length == 1 && args[0] == "--background", first;
+        using (var one = new Mutex(true, shot ? "AppDriverManager.Shot" + Process.GetCurrentProcess().Id : setup ? "AppDriverManager.Setup" : Signals.Mine + "OneInstance", out first))
         {
-            if (!first) { Native.ShowOther(); return 0; }
-            if (args.Length >= 1 && args[0] == "--uninstall") return Setup.Uninstall();
+            if (!first) { if (!background) Signals.ShowOther(); return 0; }
             var app = new Application();
             if (shot && args.Contains("--setup")) { Checks.ShotSetup(app, args); return 0; }
-            if (args.Length == 0 && !Setup.IsInstalledCopy)
+            if (setup)
             {
                 string next = null;
                 app.Run(Setup.Window(MainUi.SystemDark(), delegate(string exe) { next = exe; }));
-                one.Dispose(); // so that the program started here is the first one
+                if (next == Setup.Exe) Signals.QuitInstalled(); // the version that was there before
                 if (next != null) Process.Start(new ProcessStartInfo(next, "--open") { UseShellExecute = false });
                 return 0;
             }
             var ui = new MainUi(shot, shot ? args.Contains("--dark") : (bool?)null);
-            if (shot) Checks.Shot(ui, args); else ui.W.ContentRendered += delegate { ui.Scan(); };
-            app.Run(ui.W);
-            GC.KeepAlive(one);
+            if (shot) { Checks.Shot(ui, args); app.Run(ui.W); return 0; }
+            ui.Listen();
+            if (background) { app.ShutdownMode = ShutdownMode.OnExplicitShutdown; ui.StartTray(); app.Run(); }
+            else { ui.W.ContentRendered += delegate { var t = ui.Start(); }; app.Run(ui.W); }
+            one.Dispose(); // so that the program started here is the first one
+            if (ui.Next != null) Process.Start(new ProcessStartInfo(Setup.Exe, ui.Next) { UseShellExecute = false });
             return 0;
         }
     }

@@ -18,6 +18,16 @@ The file is not signed, so Windows SmartScreen may warn about it. Program update
 
 ![Uninstall tab](docs/uninstall.png)
 
+- **Restart:** when an update needs one, a restart button appears after everything has finished. It never restarts on its own.
+
+## Options
+
+![Options tab](docs/options.png)
+
+- Language: Arabic or English.
+- Start with Windows (off at first): stays next to the clock, looks once a day and tells you when there are updates.
+- Update this program automatically (on at first): when a new release is published here, the installed program downloads it, checks its SHA-256 and replaces itself. Turn it off to do this yourself from Options.
+
 ## Administrator rights
 
 Setup asks for permission once and adds a scheduled task that starts the installer part as administrator, for your account only. After that, updates start without a Windows prompt. The window itself runs with normal rights, and the administrator part takes orders only from the installed program. Removing the program removes the task.
