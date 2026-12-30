@@ -24,11 +24,16 @@ class Update
     public string HardwareId = "", InstanceId = "";
     public long Size;
     public DateTime Date;
+    public bool Fetched; // its file is already downloaded
+    public Early Early; // a driver that was downloaded and checked before its turn
+    public volatile bool Ready; // its turn can come
     public bool Over; // run the new installer over the old copy, even though winget sees another kind of installer
     public bool IsDriver { get { return Kind != "winget"; } }
     // Ignoring is per device or per program, so it also covers later versions.
     public string Key { get { return Kind == "winget" ? "app:" + Id : "drv:" + (HardwareId.Length > 0 ? HardwareId : Name); } }
 }
+
+class Early { public Outcome Bad; public List<string> Infs = new List<string>(); }
 
 class Device
 {
@@ -151,8 +156,8 @@ static class Winget
         return cat == UnicodeCategory.NonSpacingMark || cat == UnicodeCategory.Format ? 0 : 1;
     }
 
-    // winget shows no progress when its output is not a console, but Windows' own download service does. -1 = nothing downloading.
-    public static int DownloadPercent()
+    // winget shows no progress when its output is not a console, but Windows' own download service does. Null = nothing downloading.
+    public static long[] DownloadBytes()
     {
         try
         {
@@ -162,26 +167,26 @@ static class Winget
                 {
                     ulong size = Convert.ToUInt64(o["FileSize"] ?? 0UL);
                     if (Convert.ToInt32(o["Status"] ?? -1) == 0 && size > 0 && (o["PredefinedCallerApplication"] as string) == "Windows Package Manager") // 0 = downloading
-                        return (int)Math.Min(100UL, Convert.ToUInt64(o["TotalBytesDownloaded"] ?? 0UL) * 100 / size);
+                        return new[] { (long)Convert.ToUInt64(o["TotalBytesDownloaded"] ?? 0UL), (long)size };
                 }
         }
         catch (Exception) { }
-        return -1;
+        return null;
     }
 
     // Reports the download while action runs, then that it is installing.
-    public static T WithProgress<T>(Action<string, int> progress, Func<T> action)
+    public static T WithProgress<T>(Action<string, int, string> progress, Func<T> action)
     {
         var done = new ManualResetEvent(false);
         var t = new Thread(delegate()
         {
-            int last = -1;
+            Meter m = null;
             while (!done.WaitOne(1500))
             {
-                int p = DownloadPercent();
+                var b = DownloadBytes();
                 if (done.WaitOne(0)) return;
-                if (p >= 0 && p != last) { last = p; progress(St.Downloading, p); }
-                else if (p < 0 && last >= 0) { last = -1; progress(St.Installing, -1); }
+                if (b != null) { if (m == null) m = new Meter(); progress(St.Downloading, Meter.Percent(b[0], b[1]), m.At(b[0], b[1], true)); }
+                else if (m != null) { m = null; progress(St.Installing, -1, ""); }
             }
         }) { IsBackground = true };
         t.Start();

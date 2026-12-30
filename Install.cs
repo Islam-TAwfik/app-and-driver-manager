@@ -16,10 +16,10 @@ using System.Threading;
 // Codes, not sentences: the window turns them into Arabic or English.
 static class St
 {
-    public const string Waiting = "waiting", Restore = "restore", Downloading = "downloading", Installing = "installing", Done = "done", DoneRestart = "donerestart",
+    public const string Waiting = "waiting", Ready = "ready", SetupFailed = "setupfailed", Restore = "restore", Downloading = "downloading", Installing = "installing", Done = "done", DoneRestart = "donerestart",
         InUse = "inuse", Closing = "closing", Preparing = "preparing", WontClose = "wontclose", OtherInstaller = "otherinstaller", DoneOldLeft = "doneoldleft", Kept = "kept", Mismatch = "mismatch", BadHash = "badhash", NoFile = "nofile", NotApplicable = "notapplicable", NeedsRestart = "needsrestart",
         Busy = "busy", UserCancelled = "usercancelled", Unsupported = "unsupported", AsUser = "asuser", Stopped = "stopped", Timeout = "timeout", Network = "network", Failed = "failed";
-    public static bool IsFinal(string s) { return s != Waiting && s != Restore && s != Downloading && s != Installing && s != AsUser && s != Closing && s != Preparing; }
+    public static bool IsFinal(string s) { return s != Waiting && s != Ready && s != Restore && s != Downloading && s != Installing && s != AsUser && s != Closing && s != Preparing; }
     public static bool IsOk(string s) { return s == Done || s == DoneRestart || s == DoneOldLeft; }
 }
 
@@ -32,14 +32,22 @@ class Outcome
 static class Installer
 {
     // progress(state, percent); percent is -1 when unknown.
-    public static Outcome Install(Update u, Action<string, int> progress)
+    public static Outcome Install(Update u, Action<string, int, string> progress)
     {
-        try
-        {
-            if (u.Kind == "winget") return App(u, progress);
-            if (u.Kind == "catalog") return CatalogDriver(u, progress);
-            return WuDriver(u, progress);
-        }
+        return Guard(delegate { return u.Kind == "winget" ? App(u, progress) : u.Kind == "catalog" ? CatalogDriver(u, progress) : WuDriver(u, progress); });
+    }
+
+    // Downloads a driver before its turn.
+    public static void Prepare(Update u, Action<string, int, string> progress, CancellationToken stop)
+    {
+        var e = new Early();
+        e.Bad = Guard(delegate { return u.Kind == "catalog" ? Fetch(u, progress, e.Infs, stop) : WuDriver(u, progress, true); });
+        u.Early = e;
+    }
+
+    static Outcome Guard(Func<Outcome> work)
+    {
+        try { return work(); }
         catch (TimeoutException) { return new Outcome(St.Timeout); }
         catch (Exception e)
         {
@@ -49,17 +57,19 @@ static class Installer
         }
     }
 
-    public static Outcome App(Update u, Action<string, int> progress)
+    public static Outcome App(Update u, Action<string, int, string> progress)
     {
         if (!Regex.IsMatch(u.Id, @"^[^\s""]+$") || !Regex.IsMatch(u.Source, @"^[\w.-]+$")) return new Outcome(St.Failed, "bad id");
         // winget starts deleting the old files of a portable program before it notices that one is in use.
         if (PortableInUse(u.Id)) return new Outcome(St.InUse);
-        progress(St.Preparing, -1);
+        progress(u.Fetched ? St.Installing : St.Preparing, -1, "");
         string o = ""; int code;
         // Long, because one limit covers a download of several gigabytes and its installation.
         try { code = Winget.WithProgress(progress, delegate { return Proc.Run(Winget.Exe, Winget.UpgradeArgs(u.Id, u.Source, u.Over), 3 * 3600000, out o); }); }
         catch (System.ComponentModel.Win32Exception) { return new Outcome(St.AsUser); } // winget is per user: let the window try
         var r = FromWinget(code, o);
+        // An older second copy makes winget offer the version that is already here.
+        if (r.State == St.NotApplicable && Running.Installed(u.Name, u.NewVersion)) return new Outcome(St.DoneOldLeft);
         // The new installer may have added a second copy instead of replacing the first.
         return u.Over && r.State == St.Done && Running.Installed(u.Name, u.OldVersion) ? new Outcome(St.DoneOldLeft) : r;
     }
@@ -87,6 +97,10 @@ static class Installer
             case 0x8A15008E: return new Outcome(St.OtherInstaller);
             case 0x8A150011: return new Outcome(St.BadHash);
         }
+        // The program's own installer failed. Its number says more than winget's.
+        var own = Regex.Match(output, @"exit code: (-?\d+)");
+        if ((uint)code == 0x8A150006 && own.Success)
+            return new Outcome(own.Groups[1].Value == "1618" ? St.Busy : own.Groups[1].Value == "1602" ? St.UserCancelled : St.SetupFailed, own.Groups[1].Value);
         string last = output.Replace("\r", "").Split('\n').Select(l => l.Trim()).LastOrDefault(l => l.Length > 3) ?? "";
         return new Outcome(St.Failed, last + " (0x" + ((uint)code).ToString("X8") + ")");
     }
@@ -104,19 +118,24 @@ static class Installer
     }
 
     // Downloads and unpacks a catalog driver and returns the INF files that really are for this device.
-    public static Outcome Fetch(Update u, Action<string, int> progress, List<string> infs)
+    public static Outcome Fetch(Update u, Action<string, int, string> progress, List<string> infs, CancellationToken stop = default(CancellationToken))
     {
-        progress(St.Downloading, 0);
+        progress(St.Downloading, -1, "");
         var links = Catalog.Links(u.Id).GetAwaiter().GetResult();
         if (links.Count == 0) return new Outcome(St.NoFile);
-        string dir = WorkFolder(); var folders = new List<string>();
+        string dir = WorkFolder(); long before = 0; var meter = new Meter(); var folders = new List<string>();
         for (int i = 0; i < links.Count; i++)
         {
             string to;
             if (unpacked.TryGetValue(links[i].Sha256, out to)) { folders.Add(to); continue; }
             string key = Guid.NewGuid().ToString("N"), cab = Path.Combine(dir, key + ".cab");
-            int n = i;
-            Download(links[i].Url, cab, delegate(int p) { progress(St.Downloading, (n * 100 + p) / links.Count); });
+            long now = 0;
+            Download(Catalog.Http, links[i].Url, cab, delegate(long got, long total)
+            {
+                now = got; long all = Math.Max(links.Count == 1 ? total : u.Size, before + got);
+                string s = meter.At(before + got, all); if (s != null) progress(St.Downloading, Meter.Percent(before + got, all), s);
+            }, stop);
+            before += now;
             using (var sha = SHA256.Create())
             using (var f = File.OpenRead(cab))
                 if (Convert.ToBase64String(sha.ComputeHash(f)) != links[i].Sha256) return new Outcome(St.BadHash);
@@ -149,13 +168,12 @@ static class Installer
 
     static string Sys(string exe) { return Path.Combine(Environment.SystemDirectory, exe); }
 
-    static void Download(string url, string file, Action<int> percent)
+    public static void Download(HttpClient http, string url, string file, Action<long, long> progress, CancellationToken stop)
     {
-        using (var resp = Catalog.Http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead).GetAwaiter().GetResult())
+        using (var resp = http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, stop).GetAwaiter().GetResult())
         {
             resp.EnsureSuccessStatusCode();
             long total = resp.Content.Headers.ContentLength ?? 0, got = 0;
-            int last = -1;
             using (var s = resp.Content.ReadAsStreamAsync().GetAwaiter().GetResult())
             using (var f = File.Create(file))
             {
@@ -163,24 +181,23 @@ static class Installer
                 while (true)
                 {
                     var read = s.ReadAsync(buf, 0, buf.Length);
-                    if (!read.Wait(60000)) throw new HttpRequestException("download stalled");
+                    if (!read.Wait(60000, stop)) throw new HttpRequestException("download stalled");
                     if (read.Result == 0) break;
                     f.Write(buf, 0, read.Result);
                     got += read.Result;
-                    int p = total > 0 ? (int)(got * 100 / total) : 0;
-                    if (p != last) percent(last = p);
+                    progress(got, total);
                 }
             }
             if (total > 0 && got != total) throw new HttpRequestException("download incomplete");
         }
     }
 
-    static Outcome CatalogDriver(Update u, Action<string, int> progress)
+    static Outcome CatalogDriver(Update u, Action<string, int, string> progress)
     {
-        var infs = new List<string>();
-        var bad = Fetch(u, progress, infs);
-        if (bad != null) return bad;
-        progress(St.Installing, -1);
+        if (u.Early == null) Prepare(u, progress, default(CancellationToken));
+        if (u.Early.Bad != null) return u.Early.Bad;
+        var infs = u.Early.Infs;
+        progress(St.Installing, -1, "");
         bool restart = false; string o = ""; int code = 0;
         foreach (string inf in infs)
         {
@@ -195,9 +212,10 @@ static class Installer
         return new Outcome(restart ? St.DoneRestart : St.Kept);
     }
 
-    static Outcome WuDriver(Update u, Action<string, int> progress)
+    static Outcome WuDriver(Update u, Action<string, int, string> progress, bool onlyDownload = false)
     {
-        progress(St.Downloading, -1);
+        if (u.Early != null && u.Early.Bad != null) return u.Early.Bad;
+        progress(u.Early != null ? St.Installing : St.Downloading, -1, "");
         dynamic session = Activator.CreateInstance(Type.GetTypeFromProgID("Microsoft.Update.Session"));
         dynamic found = session.CreateUpdateSearcher().Search("UpdateID='" + new Guid(u.Id) + "'");
         if (found.Updates.Count == 0) return new Outcome(St.NotApplicable);
@@ -208,7 +226,8 @@ static class Installer
         dynamic dl = session.CreateUpdateDownloader(); dl.Updates = one;
         dynamic dr = dl.Download();
         if ((int)dr.ResultCode != 2) return new Outcome(St.Failed, "Windows Update 0x" + ((int)dr.HResult).ToString("X8"));
-        progress(St.Installing, -1);
+        if (onlyDownload) return null;
+        progress(St.Installing, -1, "");
         dynamic ins = session.CreateUpdateInstaller(); ins.Updates = one;
         dynamic ir = ins.Install();
         if ((int)ir.ResultCode != 2) return new Outcome(St.Failed, "Windows Update 0x" + ((int)ir.HResult).ToString("X8"));
@@ -239,11 +258,11 @@ static class Wire
     public static string Join(params string[] f) { return string.Join("\t", f.Select(Clean)); }
     public static string Pack(int index, Update u)
     {
-        return Join("JOB", index.ToString(), u.Kind, u.Id, u.Source, u.HardwareId, u.InstanceId, u.ClassName, u.NewVersion, u.Name, u.OldVersion, u.Over ? "1" : "0");
+        return Join("JOB", index.ToString(), u.Kind, u.Id, u.Source, u.HardwareId, u.InstanceId, u.ClassName, u.NewVersion, u.Name, u.OldVersion, u.Over ? "1" : "0", u.Size.ToString());
     }
     public static Update Unpack(string[] f)
     {
-        return new Update { Kind = f[2], Id = f[3], Source = f[4], HardwareId = f[5], InstanceId = f[6], ClassName = f[7], NewVersion = f[8], Name = f[9], OldVersion = f[10], Over = f[11] == "1" };
+        return new Update { Kind = f[2], Id = f[3], Source = f[4], HardwareId = f[5], InstanceId = f[6], ClassName = f[7], NewVersion = f[8], Name = f[9], OldVersion = f[10], Over = f[11] == "1", Size = long.Parse(f[12]) };
     }
 }
 
@@ -290,28 +309,52 @@ static class Worker
                     foreach (var l in deletes) w.WriteLine(Leftovers.Delete(l, others) ? "1" : "0");
                     pipe.WaitForPipeDrain(); return 0;
                 }
-                if (f[0] == "JOB" && f.Length >= 12) jobs.Add(new KeyValuePair<int, Update>(int.Parse(f[1]), Wire.Unpack(f)));
+                if (f[0] == "JOB" && f.Length >= 13) jobs.Add(new KeyValuePair<int, Update>(int.Parse(f[1]), Wire.Unpack(f)));
             }
             if (line == null) return 1;
-            bool stop = false;
+            bool stop = false; var cut = new CancellationTokenSource(); var changed = new AutoResetEvent(false);
             // "STOP", or the window going away, ends the work after the current item. Nothing is cut off half way.
             string answer = null; var answered = new AutoResetEvent(false);
             var listen = new Thread(delegate()
             {
-                try { string l; while ((l = r.ReadLine()) != null) if (l == "STOP") stop = true; else { answer = l; answered.Set(); } } catch { }
-                stop = true; answered.Set();
+                try { string l; while ((l = r.ReadLine()) != null)
+                    {
+                        var f = l.Split('\t'); int n;
+                        if (l == "STOP") { stop = true; cut.Cancel(); changed.Set(); }
+                        else if (f[0] == "READY" && f.Length == 3 && int.TryParse(f[1], out n)) { foreach (var j in jobs.Where(x => x.Key == n)) { j.Value.Fetched = f[2] == "1"; j.Value.Ready = true; } changed.Set(); }
+                        else { answer = l; answered.Set(); }
+                    }
+                } catch { }
+                stop = true; cut.Cancel(); answered.Set(); changed.Set();
             }) { IsBackground = true };
             listen.Start();
+            // The window downloads the programs. Drivers are downloaded here, in a folder that only administrators can change.
+            var early = new Thread(delegate()
+            {
+                foreach (var j in jobs.Where(x => x.Value.IsDriver))
+                {
+                    if (stop) return;
+                    int index = j.Key; Action<string, int, string> show = delegate(string s, int p, string d) { try { send(index, s, p, d); } catch (IOException) { stop = true; } };
+                    if (dry) j.Value.Early = new Early(); else Installer.Prepare(j.Value, show, cut.Token);
+                    if (!stop && j.Value.Early.Bad == null) show(St.Ready, -1, "");
+                    j.Value.Ready = true; changed.Set();
+                }
+            }) { IsBackground = true };
+            early.Start();
             if (!dry && jobs.Any(j => j.Value.IsDriver))
             {
                 send(-1, St.Restore, -1, "");
                 Installer.RestorePoint();
             }
-            foreach (var j in jobs)
+            var left = jobs.ToList();
+            while (left.Count > 0)
             {
-                if (stop) { try { send(j.Key, St.Stopped, -1, ""); } catch (IOException) { break; } continue; }
+                if (stop) { early.Join(5000); try { foreach (var x in left) send(x.Key, St.Stopped, -1, ""); } catch (IOException) { } break; }
+                int at = Next(left.Select(x => x.Value).ToList());
+                if (at < 0) { changed.WaitOne(1000); continue; }
+                var j = left[at]; left.RemoveAt(at);
                 int index = j.Key;
-                Action<string, int> progress = delegate(string s, int p) { try { send(index, s, p, ""); } catch (IOException) { stop = true; } };
+                Action<string, int, string> progress = delegate(string s, int p, string d) { try { send(index, s, p, d); } catch (IOException) { stop = true; } };
                 Func<bool, Outcome> run = delegate(bool again) { return dry ? DryRun(progress, !again && j.Value.Id == "Zoom.Zoom.EXE") : Installer.Install(j.Value, progress); };
                 var o = run(false);
                 if (o.State == St.InUse)
@@ -324,17 +367,24 @@ static class Worker
                 }
                 try { send(index, o.State, -1, o.Detail); } catch (IOException) { break; }
             }
-            Installer.Cleanup();
+            early.Join(5000); Installer.Cleanup();
             try { lock (w) w.WriteLine("END"); pipe.WaitForPipeDrain(); } catch (IOException) { }
             return 0;
         }
     }
 
-    static Outcome DryRun(Action<string, int> progress, bool inUse)
+    // The first one whose file is here. Network drivers wait until everything is downloaded, because they drop the connection. -1 = none yet.
+    public static int Next(List<Update> left)
+    {
+        Func<Update, bool> net = u => u.IsDriver && u.ClassName.Equals("Net", StringComparison.OrdinalIgnoreCase);
+        int i = left.FindIndex(u => !net(u) && u.Ready);
+        return i >= 0 ? i : left.All(u => net(u) && u.Ready) ? 0 : -1;
+    }
+
+    static Outcome DryRun(Action<string, int, string> progress, bool inUse)
     {
         if (inUse) return new Outcome(St.InUse);
-        for (int p = 0; p <= 100; p += 20) { progress(St.Downloading, p); Thread.Sleep(60); }
-        progress(St.Installing, -1); Thread.Sleep(200);
+        progress(St.Installing, -1, ""); Thread.Sleep(200);
         return new Outcome(St.Done);
     }
 }

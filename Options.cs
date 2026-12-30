@@ -128,7 +128,7 @@ partial class MainUi
     public void Listen()
     {
         Signals.Listen(delegate { W.Dispatcher.BeginInvoke(new Action(Open)); }, delegate { W.Dispatcher.BeginInvoke(new Action(Quit)); });
-        W.Closed += delegate { if (tray != null) tray.Dispose(); Application.Current.Shutdown(); };
+        W.Closed += delegate { if (ahead != null) ahead.Clean(i => running != null && i < running.Count && (running[i].State == St.Installing || running[i].State == St.Preparing)); if (tray != null) tray.Dispose(); Application.Current.Shutdown(); };
     }
     // Windows refuses to show or close a window that is already closing, also while it asks "Close?".
     bool closing, installingSelf;

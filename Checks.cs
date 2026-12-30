@@ -27,6 +27,16 @@ static class Checks
         ok("winget: wide characters keep the columns", a.Any(x => x.Id == "Test.Wide" && x.NewVersion == "2.0"));
         ok("winget: nothing from an empty answer", Winget.Parse("No installed package found matching input criteria.").Count == 0);
 
+        var info = AppFiles.Parse("Installer:\r\n  Typ: wix\r\n  Adresse: https://x.test/a/b-1.0.msi\r\n  SHA256: " + new string('A', 64) + "\r\n  Datum: 2026-12-25\r\n");
+        ok("sizes: address and hash are read in any language", info != null && info.Url == "https://x.test/a/b-1.0.msi" && info.Sha == new string('a', 64));
+        ok("sizes: no hash, no download", AppFiles.Parse("Homepage: https://x.test/\r\nLicense: MIT\r\n") == null);
+        ok("ahead: file goes where winget looks", info != null && AppFiles.Target(new Update { Id = "A.B", NewVersion = "1.0" }, info).EndsWith("WinGet\\A.B.1.0\\b-1.0.msi") && AppFiles.Target(new Update { Id = "A.B", NewVersion = "1.0" }, new AppInfo { Url = "https://x.test/get?id=1", Sha = "abc" }).EndsWith("A.B.1.0\\abc"));
+        var met = new Meter(); met.At(0, 100, 0, true); ok("ahead: speed", met.At(5000, 100, 1000, true) == "5000|100|5000" && met.At(5000, 100, 1100, false) == null && Meter.Read("x") == null);
+        Update p1 = new Update { Kind = "winget" }, d1 = new Update { Kind = "catalog", ClassName = "Media" }, n1 = new Update { Kind = "catalog", ClassName = "Net" }; var q = new List<Update> { p1, d1, n1 };
+        n1.Ready = true; ok("ahead: network driver waits for the downloads", Worker.Next(q) == -1); d1.Ready = true; ok("ahead: a ready one goes first", Worker.Next(q) == 1);
+        q.Remove(d1); q.Remove(p1); ok("ahead: network driver is last", Worker.Next(q) == 0);
+        ok("winget: the installer's own code", Installer.FromWinget(unchecked((int)0x8A150006), "Installer failed with exit code: 1603").State == St.SetupFailed && Installer.FromWinget(unchecked((int)0x8A150006), "Installer failed with exit code: 1618").State == St.Busy);
+
         ok("catalog: Windows 11 24H2 entry fits 26200", Catalog.ProductFloor("Windows 11 Client, version 24H2 and later, Servicing Drivers", 26200) == 26100);
         ok("catalog: newer Windows entry does not fit", Catalog.ProductFloor("Windows 11 Client, version 26H1 and later, Servicing Drivers", 26200) == 0);
         ok("catalog: Windows 10 Vibranium fits", Catalog.ProductFloor("Windows 10, Vibranium and later, Servicing Drivers", 26200) == 19041);
@@ -147,7 +157,7 @@ static class Checks
 
     static Update Drv(string n, string c, string v, string a, string b, long mb)
     { return new Update { Kind = "catalog", Id = n, Name = n, ClassName = c, Vendor = v, OldVersion = a, NewVersion = b, Size = mb << 20, Date = new DateTime(2026, 11, 9), HardwareId = n }; }
-    static Update App(string n, string id, string a, string b) { return new Update { Kind = "winget", Name = n, Id = id, OldVersion = a, NewVersion = b }; }
+    static Update App(string n, string id, string a, string b, long mb = 0) { return new Update { Kind = "winget", Name = n, Id = id, OldVersion = a, NewVersion = b, Size = mb << 20 }; }
 
     static Program P(string name, string pub, string ver, long mb) { return new Program { Name = name, Publisher = pub, Version = ver, Size = mb << 20, Date = new DateTime(2026, 11, 9), Command = "x" }; }
 
@@ -234,6 +244,27 @@ static class Checks
         Directory.Delete(dir, true); File.WriteAllText(file, res); return res.Contains("FAIL") ? 1 : 0;
     }
 
+    // Sizes of the real updates on this PC, and one real download (this program's own release) with a wrong hash, a stop and a clean-up.
+    public static int AheadOfTime(string file)
+    {
+        var o = new StringBuilder(); var sw = Stopwatch.StartNew(); bool bad = false;
+        Action<string, bool> ok = delegate(string n, bool v) { o.AppendLine((v ? "ok    " : "FAIL  ") + n); if (!v) bad = true; };
+        var l = Winget.Scan(); long scan = sw.ElapsedMilliseconds; var infos = Task.WhenAll(l.Select(AppFiles.Info)).Result;
+        o.AppendLine("list " + scan + " ms, sizes " + (sw.ElapsedMilliseconds - scan) + " ms");
+        for (int i = 0; i < l.Count; i++) o.AppendLine("  " + l[i].Id + " " + l[i].NewVersion + ": " + (infos[i] == null ? "no file" : L.Size(infos[i].Size) + " " + Path.GetFileName(AppFiles.Target(l[i], infos[i]))));
+        var r = SelfUpdate.Latest().Result; var u = new Update { Kind = "winget", Id = "AppDriverManager.Test", NewVersion = r.Version.ToString() };
+        var a = new AppInfo { Url = r.Url, Sha = r.Hash, Size = r.Size }; string to = AppFiles.Target(u, a), last = ""; bool ours;
+        ok("downloaded and checked", AppFiles.Download(u, a, delegate(int p, string s) { last = s; }, default(System.Threading.CancellationToken), out ours) == to && ours && new FileInfo(to).Length == r.Size); o.AppendLine("  last report:" + L.Traffic(last));
+        ok("used again without a download", AppFiles.Download(u, a, delegate { throw new Exception(); }, default(System.Threading.CancellationToken), out ours) == to && !ours);
+        File.Delete(to); a.Sha = new string('0', 64);
+        ok("wrong hash is not kept", AppFiles.Download(u, a, delegate { }, default(System.Threading.CancellationToken), out ours) == null && !File.Exists(to));
+        var cut = new System.Threading.CancellationTokenSource(); a.Sha = r.Hash; bool stopped = false;
+        try { AppFiles.Download(u, a, delegate { cut.Cancel(); }, cut.Token, out ours); } catch (Exception) { stopped = true; }
+        ok("stop leaves nothing behind", stopped && Directory.GetFiles(Path.GetDirectoryName(to)).Length == 0);
+        Directory.Delete(Path.GetDirectoryName(to));
+        File.WriteAllText(file, o + (bad ? "FAILED" : "ALL PASSED")); return bad ? 1 : 0;
+    }
+
     // Being opened again, or asked to quit, while the window asks whether to close.
     public static int Closing(Application app, string file)
     {
@@ -274,9 +305,9 @@ static class Checks
         ui.Fill(new List<Update> {
             Drv("Realtek Audio", "MEDIA", "Realtek Semiconductor Corp.", "6.0.10050.1", "6.0.10069.1", 12), Drv("FPC Fingerprint Reader", "Biometric", "Fingerprint Cards AB", "14.25.0.45", "14.25.0.61", 1),
             Drv("Intel(R) Wi-Fi 6E AX211 160MHz", "Net", "Intel", "24.70.0.3", "24.90.0.3", 24), Drv("Intel RST VMD Controller A77F", "SCSIAdapter", "Intel Corporation", "20.2.13.1038", "20.3.0.1004", 1), Drv("USB Camera", "Camera", "Realtek", "", "10.0.22000.20409", 5),
-            App("Git", "Git.Git", "2.56.0.4", "2.56.1.2"), App("Node.js", "OpenJS.NodeJS.24", "24.21.0", "24.22.3"), App("WinRAR 7.23 (64-bit)", "RARLab.WinRAR", "7.23.0", "7.30.0"),
-            App("Microsoft Visual C++ v14 Redistributable (x64) - 14.51.36247", "Microsoft.VCRedist.2015+.x64", "14.51.36247.0", "14.52.37029.0"), App("PowerToys (Preview) x64", "Microsoft.PowerToys", "0.103.3551.0", "0.103.3622"),
-            App("Microsoft Visual Studio Code (User)", "Microsoft.VisualStudioCode", "1.146.0", "1.151.1"), App("Zoom Workplace", "Zoom.Zoom.EXE", "7.2.5 (51704)", "7.3.0 (55624)") });
+            App("Git", "Git.Git", "2.56.0.4", "2.56.1.2", 64), App("Node.js", "OpenJS.NodeJS.24", "24.21.0", "24.22.3", 31), App("WinRAR 7.23 (64-bit)", "RARLab.WinRAR", "7.23.0", "7.30.0", 4),
+            App("Microsoft Visual C++ v14 Redistributable (x64) - 14.51.36247", "Microsoft.VCRedist.2015+.x64", "14.51.36247.0", "14.52.37029.0", 25), App("PowerToys (Preview) x64", "Microsoft.PowerToys", "0.103.3551.0", "0.103.3622", 312),
+            App("Microsoft Visual Studio Code (User)", "Microsoft.VisualStudioCode", "1.146.0", "1.151.1", 118), App("Zoom Workplace", "Zoom.Zoom.EXE", "7.2.5 (51704)", "7.3.0 (55624)", 205) });
         ui.FillPrograms(new List<Program> { P("AnyDesk", "AnyDesk Software GmbH", "9.0.4", 8), P("Blender", "Blender Foundation", "5.3.0", 1180), P("CapCut", "Bytedance Pte. Ltd.", "9.4.0", 2300), P("Git", "The Git Development Community", "2.56.0.4", 370),
             P("Microsoft Visual C++ v14 Redistributable (x64) - 14.51.36247", "Microsoft Corporation", "14.51.36247.0", 20), P("Notepad++ (64-bit x64)", "Notepad++ Team", "8.9.1", 16), P("WinRAR 7.23 (64-bit)", "win.rar GmbH", "7.23.0", 9) });
         if (t > 0) ui.Tab(args[t + 1]);
@@ -296,7 +327,7 @@ static class Checks
             {
                 ui.SelectTab();
                 ui.Update(true);
-                await Task.Delay(2600); ui.Shot(args[1].Replace(".png", "-mid.png"));
+                await Task.Delay(args.Contains("--early") ? 900 : 2600); ui.Shot(args[1].Replace(".png", "-mid.png"));
                 for (int i = 0; i < 200 && ui.Running; i++) await Task.Delay(100);
                 await Task.Delay(200);
             }

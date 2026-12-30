@@ -3,6 +3,7 @@
 // Checks for developers:  AppDriverManager.exe --test out.txt          parser and matching tests
 //                         AppDriverManager.exe --testclose out.txt     closes and reopens throwaway test programs
 //                         AppDriverManager.exe --testwindow out.txt    opening and quitting while the window asks whether to close
+//                         AppDriverManager.exe --testahead out.txt     sizes of the updates found, and a trial download
 //                         AppDriverManager.exe --testremove out.txt    removes a throwaway test program and its leftovers
 //                         AppDriverManager.exe --leftovers out.txt     what would be offered for every installed program, deletes nothing
 //                         AppDriverManager.exe --scan out.txt          real scan, written as text, installs nothing
@@ -40,7 +41,7 @@ using Microsoft.Win32;
 [assembly: TargetFramework(".NETFramework,Version=v4.8")]
 [assembly: AssemblyTitle("App and Driver Manager")]
 [assembly: AssemblyProduct("App and Driver Manager")]
-[assembly: AssemblyVersion("1.3.1.0")]
+[assembly: AssemblyVersion("1.4.0.0")]
 
 static class Native
 {
@@ -92,15 +93,23 @@ static class L
     public static string Size(long b)
     {
         if (b >= 1L << 30) return (b / (double)(1L << 30)).ToString("0.0", CultureInfo.InvariantCulture) + T(" جيجابايت", " GB");
-        if (b >= 1L << 20) return b / (1L << 20) + T(" ميجابايت", " MB");
+        if (b >= 1L << 20) return (b / (double)(1L << 20)).ToString(b < 10L << 20 ? "0.#" : "0", CultureInfo.InvariantCulture) + T(" ميجابايت", " MB");
         return Math.Max(1, b / 1024) + T(" كيلوبايت", " KB");
     }
-    public static string State(string s, int pct)
+    // "12.4 of 80 MB  ·  5.2 MB/s"
+    public static string Traffic(string detail)
+    {
+        var b = Meter.Read(detail); if (b == null) return "";
+        return " " + Size(b[0]) + (b[1] > 0 ? T(" من ", " of ") + Size(b[1]) : "") + (b[2] > 0 ? "  ·  " + Size(b[2]) + T("/ث", "/s") : "");
+    }
+    public static string State(string s, int pct, string detail = "")
     {
         switch (s)
         {
             case St.Waiting: return T("في الانتظار", "Waiting");
-            case St.Downloading: return T("جاري التنزيل", "Downloading") + (pct >= 0 ? " " + pct + "%" : "");
+            case St.Downloading: return T("جاري التنزيل", "Downloading") + Traffic(detail);
+            case St.Ready: return T("تم التنزيل، في انتظار دوره", "Downloaded, waiting for its turn");
+            case St.SetupFailed: return T("مثبّت البرنامج نفسه فشل (رمز ", "The program's own installer failed (code ") + detail + T("). أعد تشغيل الجهاز وحاول مرة أخرى، أو أزل النسخة القديمة وثبّت الجديدة من موقعه", "). Restart the PC and try again, or remove the old version and install the new one from its website");
             case St.Installing: return T("جاري التثبيت", "Installing");
             case St.Preparing: return T("جاري التنزيل ثم التثبيت", "Downloading, then installing");
             case St.AsUser: return T("يُحدَّث بعد انتهاء الباقي", "Will be updated after the others");
@@ -110,7 +119,7 @@ static class L
             case St.Closing: return T("جاري إغلاق البرنامج", "Closing the program");
             case St.WontClose: return T("البرنامج لم يُغلق، وربما فيه عمل غير محفوظ. أغلقه بنفسك ثم حاول مرة أخرى", "The program did not close, maybe because of unsaved work. Close it yourself, then try again");
             case St.OtherInstaller: return T("الشركة غيّرت طريقة التثبيت في الإصدار الجديد. اضغط «تثبيت الجديدة» لتشغيل مثبّتها فوق الحالية", "The maker changed the installer in this version. Press \"Install new\" to run it over the current one");
-            case St.DoneOldLeft: return T("تم تثبيت الإصدار الجديد، وما زال القديم موجودًا. أزله من إعدادات ويندوز", "The new version is installed, but the old one is still there. Remove it in Windows Settings");
+            case St.DoneOldLeft: return T("تم تثبيت الإصدار الجديد، وما زال القديم موجودًا. أزله من تبويب «إزالة البرامج»", "The new version is installed, but the old one is still there. Remove it in the Uninstall tab");
             case St.Kept: return T("أبقى ويندوز التعريف الحالي لأنه أنسب لجهازك", "Windows kept the current driver because it suits this device better");
             case St.Mismatch: return T("الملف لا يخص هذا الجهاز، فلم يُثبَّت", "The package is not for this device, so it was not installed");
             case St.BadHash: return T("الملف المُنزَّل لا يطابق الأصل، فلم يُثبَّت", "The download does not match the original, so it was not installed");
@@ -166,8 +175,8 @@ class Row : INotifyPropertyChanged
     {
         get
         {
-            if (State != null) return L.State(State, Pct) + (State == St.Failed && Detail.Length > 0 ? ": " + Ltr(Detail) : "");
-            if (!U.IsDriver) return Ltr(U.Id);
+            if (State != null) return L.State(State, Pct, Detail) + (State == St.Waiting && U.Size > 0 ? "  ·  " + L.Size(U.Size) : "") + (State == St.Failed && Detail.Length > 0 ? ": " + Ltr(Detail) : "");
+            if (!U.IsDriver) return Ltr(U.Id) + (U.Size > 0 ? (L.Ar ? "\u200F  ·  \u200F" : "  ·  ") + L.Size(U.Size) : "");
             var parts = new List<string>();
             if (U.Vendor.Length > 0) parts.Add(Ltr(U.Vendor));
             if (U.Date.Year > 2000) parts.Add(U.Date.ToString(L.Ar ? "dd/MM/yyyy" : "yyyy-MM-dd", CultureInfo.InvariantCulture));
@@ -669,9 +678,9 @@ partial class MainUi
         else
         {
             if (rem) { ft.Text = removeNote ?? ""; fn.Text = ""; return; }
-            var act = rows.Where(r => r.Active).ToList(); long size = act.Where(r => r.U.Size > 0).GroupBy(r => r.U.Size).Sum(g => g.Key);
+            var act = rows.Where(r => r.Active).ToList(); long size = act.Where(r => r.U.IsDriver && r.U.Size > 0).GroupBy(r => r.U.Size).Sum(g => g.Key) + act.Where(r => !r.U.IsDriver).Sum(r => r.U.Size); // one package can serve several devices
             int nd = act.Count(r => r.U.IsDriver);
-            ft.Text = L.T("المحدد: ", "Selected: ") + act.Count + (act.Count > 0 ? "  ·  " + L.T("تعريفات ", "drivers ") + nd + "  ·  " + L.T("برامج ", "programs ") + (act.Count - nd) : "") + (size > 0 ? "  ·  " + L.T("تنزيل التعريفات ", "Driver downloads ") + L.Size(size) : "");
+            ft.Text = L.T("المحدد: ", "Selected: ") + act.Count + (act.Count > 0 ? "  ·  " + L.T("تعريفات ", "drivers ") + nd + "  ·  " + L.T("برامج ", "programs ") + (act.Count - nd) : "") + (size > 0 ? "  ·  " + L.T("حجم التنزيل ", "Download ") + L.Size(size) + (act.Any(r => r.U.Size == 0) ? "+" : "") : "");
             fn.Text = notice ?? L.T("بالتحديث أنت توافق على تراخيص البرامج المحددة. احفظ عملك أولًا.", "Updating accepts the licenses of the selected programs. Save your work first.");
             go.Content = L.T("تحديث المحدد", "Update selected"); go.IsEnabled = act.Count > 0 && !scanning && !Removing && !selfBusy && !starting;
         }
@@ -721,15 +730,26 @@ partial class MainUi
         try
         {
             if (!await Task.Run(() => Winget.Available())) noWinget = appsFailed = true;
-            else rows.AddRange((await Task.Run(() => Winget.Scan())).Select(u => new Row(u, this)));
+            else
+            {
+                var found = (await Task.Run(() => Winget.Scan())).Select(u => new Row(u, this)).ToList(); rows.AddRange(found);
+                foreach (var r in found) AddSize(r);
+            }
         }
         catch (Exception) { appsFailed = true; }
         appsReady = true; ShowList();
     }
 
+    async void AddSize(Row r)
+    {
+        var i = await AppFiles.Info(r.U); if (i == null || i.Size == 0) return;
+        r.U.Size = i.Size; r.Refresh(); Texts();
+    }
+
+    Ahead ahead; List<Row> running; // the rows of this run
     void Stop()
     {
-        stopping = true;
+        stopping = true; if (ahead != null) ahead.Cancel();
         try { var po = pipeOut; if (po != null) lock (po) po.WriteLine("STOP"); } catch (IOException) { }
         Texts();
     }
@@ -750,7 +770,7 @@ partial class MainUi
                 if (stopping) { r.Set(St.Stopped, -1, ""); continue; }
                 r.Set(St.Installing, -1, "");
                 Row r1 = r;
-                Action<string, int> show = delegate(string s, int p) { W.Dispatcher.Invoke(delegate { r1.Set(s, p, ""); }); };
+                Action<string, int, string> show = delegate(string s, int p, string d) { W.Dispatcher.Invoke(delegate { r1.Set(s, p, d); }); };
                 var o = await Task.Run(delegate { return Installer.Install(r1.U, show); });
                 if (o.State == St.InUse && closeOpen)
                 {
@@ -774,6 +794,7 @@ partial class MainUi
             foreach (var r in jobs.Where(j => !St.IsFinal(j.State))) r.Set(St.Failed, -1, e.Message);
             finished = true;
         }
+        if (ahead != null) { var a = ahead; ahead = null; await Task.Run(delegate { a.Clean(i => false); }); }
         var again = reopen.ToList(); reopen.Clear();
         if (again.Count > 0) await Task.Run(delegate { global::Running.Reopen(again); });
         if (jobs.Any(j => j.State == St.DoneRestart)) needRestart = true;
@@ -794,7 +815,10 @@ partial class MainUi
                 var r = new StreamReader(pipe, new UTF8Encoding(false));
                 for (int i = 0; i < jobs.Count; i++) w.WriteLine(Wire.Pack(i, jobs[i].U));
                 w.WriteLine("GO"); pipeOut = w;
-                if (stopping) w.WriteLine("STOP");
+                running = jobs;
+                ahead = new Ahead(jobs.Select(j => j.U).ToList(), dry, delegate(int i, string s, int p, string d) { W.Dispatcher.Invoke(delegate { if (!stopping && !St.IsFinal(jobs[i].State)) jobs[i].Set(s, p, d); }); },
+                    delegate(int i, bool got) { jobs[i].U.Fetched = got; lock (w) w.WriteLine(Wire.Join("READY", i.ToString(), got ? "1" : "0")); });
+                if (stopping) { ahead.Cancel(); lock (w) w.WriteLine("STOP"); }
                 string line; bool ended = false;
                 while (!ended && (line = r.ReadLine()) != null)
                 {
@@ -818,7 +842,7 @@ partial class MainUi
                         if (i < 0) notice = L.T("جاري إنشاء نقطة استعادة", "Making a restore point");
                         else
                         {
-                            notice = null; jobs[i].Set(f[2], int.Parse(f[3]), f[4]);
+                            if (f[2] != St.Downloading && f[2] != St.Ready) notice = null; jobs[i].Set(f[2], int.Parse(f[3]), f[4]);
                             if (St.IsFinal(f[2])) jobDone++;
                             if (f[2] == St.Installing || f[2] == St.Preparing) Get<ListBox>("List").ScrollIntoView(jobs[i]);
                         }
@@ -900,6 +924,7 @@ static class Entry
         if (args.Length >= 2 && args[0] == "--testremove") return Checks.Removal(args[1]);
         if (args.Length >= 2 && args[0] == "--leftovers") return Checks.ListLeftovers(args[1]);
         if (args.Length >= 2 && args[0] == "--testwindow") return Checks.Closing(new Application(), args[1]);
+        if (args.Length >= 2 && args[0] == "--testahead") return Checks.AheadOfTime(args[1]);
         if (args.Length >= 2 && args[0] == "--testclose") return Checks.Close(args[1]);
         if (args.Length >= 2 && (args[0] == "--scan" || args[0] == "--fetch")) return Checks.Scan(args[1], args[0] == "--fetch");
         if (args.Length >= 1 && args[0] == "--uninstall") return Setup.Uninstall();
