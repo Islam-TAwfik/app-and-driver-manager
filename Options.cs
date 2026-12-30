@@ -37,7 +37,7 @@ partial class MainUi
 {
     public string Next; // what to start after closing, set when a new version was put in place
     ScrollViewer options; Tray tray; Release newer;
-    bool autoSelf = true, selfBusy, starting, exiting, needRestart; string selfNote; DateTime lastCheck;
+    bool autoSelf = true, selfBusy, starting, exiting, needRestart; string selfNote; DateTime lastCheck, lastSelf;
     bool OptionsTab { get { return Get<RadioButton>("TabOptions").IsChecked == true; } }
     T Opt<T>(string name) where T : class { return (T)options.FindName(name); }
 
@@ -66,7 +66,7 @@ partial class MainUi
         var with = Opt<CheckBox>("WithWindows"); with.Content = L.T("التشغيل مع بدء ويندوز", "Start with Windows"); with.IsEnabled = installed; with.IsChecked = !demo && installed && AutoStart.On;
         Opt<TextBlock>("WithWindowsNote").Text = installed ? L.T("يعمل بجانب الساعة، ويفحص مرة كل يوم، ويُعلمك عند وجود تحديثات. لا يثبّت تعريفات أو برامج من تلقاء نفسه.", "Stays next to the clock, looks once a day and tells you when there are updates. It never installs drivers or programs on its own.") : later;
         var auto = Opt<CheckBox>("AutoSelf"); auto.Content = L.T("تحديث هذا البرنامج تلقائيًا", "Update this program automatically"); auto.IsEnabled = installed; auto.IsChecked = installed && autoSelf;
-        Opt<TextBlock>("AutoSelfNote").Text = installed ? L.T("عند صدور نسخة جديدة على GitHub تُثبَّت عند فتح البرنامج، ثم يُعاد فتحه.", "When a new version is released on GitHub, it is installed as the program opens, and the program opens again.") : later;
+        Opt<TextBlock>("AutoSelfNote").Text = installed ? L.T("عند صدور نسخة جديدة على GitHub تُثبَّت عند فتح البرنامج أو الرجوع إليه، ثم يُعاد فتحه.", "When a new version is released on GitHub, it is installed when you open the program or come back to it, and the program opens again.") : later;
         Opt<TextBlock>("AboutTitle").Text = L.T("حول البرنامج", "About");
         Opt<TextBlock>("AppTitle").Text = L.T("مدير البرامج والتعريفات", "App and Driver Manager");
         Opt<TextBlock>("AppVersion").Text = L.T("الإصدار ", "Version ") + SelfUpdate.Own;
@@ -82,6 +82,7 @@ partial class MainUi
     async Task CheckSelf(bool asked)
     {
         if (selfBusy) return;
+        lastSelf = DateTime.Now;
         selfBusy = true; if (asked) selfNote = L.T("جاري البحث", "Checking"); Texts();
         try
         {
@@ -111,6 +112,18 @@ partial class MainUi
         Refresh(); return false;
     }
 
+    // For a program that stays open: looks again when the person comes back to it, and every hour.
+    // It only installs when they come back, and nothing they chose or still have to do would be lost.
+    public static bool MayReplace(bool back, bool auto, bool restartWaiting, int chosen) { return back && auto && !restartWaiting && chosen == 0; }
+    async void LookAgain(bool back)
+    {
+        if (demo || !Setup.IsInstalledCopy || closing || starting || scanning || Running || Removing || selfBusy) return;
+        if (newer == null) { if (DateTime.Now - lastSelf < TimeSpan.FromMinutes(back ? 10 : 60)) return; await CheckSelf(false); }
+        if (closing || newer == null || starting || scanning || Running || Removing || selfBusy) return;
+        if (MayReplace(back && W.IsActive && OwnedWindowsClosed, autoSelf, needRestart, rows.Count(r => r.Active)) && DateTime.Now - lastTry > TimeSpan.FromMinutes(10)) { lastTry = DateTime.Now; await UpdateSelf(true); }
+    }
+    DateTime lastTry; bool OwnedWindowsClosed { get { return W.OwnedWindows.Count == 0; } }
+
     // Its own new version first, so that a scan is not cut off by it.
     public async Task Start()
     {
@@ -128,7 +141,9 @@ partial class MainUi
     public void Listen()
     {
         Signals.Listen(delegate { W.Dispatcher.BeginInvoke(new Action(Open)); }, delegate { W.Dispatcher.BeginInvoke(new Action(Quit)); });
-        W.Closed += delegate { if (ahead != null) ahead.Clean(i => running != null && i < running.Count && (running[i].State == St.Installing || running[i].State == St.Preparing)); if (tray != null) tray.Dispose(); Application.Current.Shutdown(); };
+        W.Activated += delegate { LookAgain(true); };
+        var hourly = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromMinutes(15) }; hourly.Tick += delegate { LookAgain(false); }; hourly.Start();
+        W.Closed += delegate { hourly.Stop(); if (ahead != null) ahead.Clean(i => running != null && i < running.Count && (running[i].State == St.Installing || running[i].State == St.Preparing)); if (tray != null) tray.Dispose(); Application.Current.Shutdown(); };
     }
     // Windows refuses to show or close a window that is already closing, also while it asks "Close?".
     bool closing, installingSelf;

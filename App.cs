@@ -41,7 +41,7 @@ using Microsoft.Win32;
 [assembly: TargetFramework(".NETFramework,Version=v4.8")]
 [assembly: AssemblyTitle("App and Driver Manager")]
 [assembly: AssemblyProduct("App and Driver Manager")]
-[assembly: AssemblyVersion("1.4.0.0")]
+[assembly: AssemblyVersion("1.4.1.0")]
 
 static class Native
 {

@@ -62,6 +62,7 @@ static class Checks
 
         string rel = "{\"tag_name\":\"v2.0.1\",\"assets\":[{\"name\":\"AppDriverManager.exe\",\"size\":5,\"digest\":\"sha256:" + new string('a', 64) + "\",\"browser_download_url\":\"" + SelfUpdate.Project + "/releases/download/v2.0.1/AppDriverManager.exe\"}]}";
         var got = SelfUpdate.Parse(rel);
+        ok("own update: an open program is replaced only when nothing is lost", MainUi.MayReplace(true, true, false, 0) && !MainUi.MayReplace(false, true, false, 0) && !MainUi.MayReplace(true, false, false, 0) && !MainUi.MayReplace(true, true, true, 0) && !MainUi.MayReplace(true, true, false, 2));
         ok("own update: release is read", got != null && got.Version == new Version(2, 0, 1) && got.Size == 5);
         ok("own update: other address refused", SelfUpdate.Parse(rel.Replace("Islam-TAwfik/", "someone/")) == null);
         ok("own update: no SHA-256 refused", SelfUpdate.Parse(rel.Replace("sha256:", "md5:")) == null);

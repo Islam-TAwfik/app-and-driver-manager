@@ -38,9 +38,10 @@ static class SelfUpdate
         return null;
     }
 
+    // The changing end keeps an older saved answer from hiding a version that has just come out.
     public static async Task<Release> Latest()
     {
-        var r = Parse(await Catalog.Http.GetStringAsync(Api).ConfigureAwait(false));
+        var r = Parse(await Catalog.Http.GetStringAsync(Api + "?t=" + DateTime.UtcNow.Ticks).ConfigureAwait(false));
         if (r == null) throw new HttpRequestException(L.T("إجابة غير متوقعة من GitHub", "Unexpected answer from GitHub"));
         return r;
     }
